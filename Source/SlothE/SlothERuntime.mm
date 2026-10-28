@@ -191,6 +191,7 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
     std::atomic<uint64_t> _logState;
     id _diagnosticLogObserver;
     NSISO8601DateFormatter *_logFormatter; // log queue only
+    SlothECorrectionLog *_correctionLog;   // v3.4q: own queue, own switch
 
     dispatch_queue_t _computeQueue;
     // coalescing job mailbox (any thread, under _jobMutex)
@@ -217,6 +218,7 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
 
 @synthesize resourcePath = _resourcePath;
 @synthesize logPath = _logPath;
+@synthesize correctionLog = _correctionLog;
 @synthesize computeQueue = _computeQueue;
 @synthesize debugComputeDelayMilliseconds = _debugComputeDelayMilliseconds;
 @synthesize commitWaitMilliseconds = _commitWaitMilliseconds;
@@ -296,6 +298,9 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
     self = [self initWithResourcePath:resourcePath logPath:logPath];
     if (self) {
         _useModelStore = YES;  // v3.4p: the application loads its models from the model store
+        if (logPath != nil) {
+            _correctionLog.path = [SlothERuntime correctionLogPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
+        }
         _logState.store(logPath != nil && [SlothERuntime diagnosticLogPreference] ? 1 : 0);
         __weak SlothERuntime *weakSelf = self;
         _diagnosticLogObserver = [NSNotificationCenter.defaultCenter addObserverForName:SlothEDiagnosticLogPreferenceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
@@ -365,6 +370,7 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
         _logQueue = dispatch_queue_create("org.openvanilla.McBopomofoLM.slothe.log", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         dispatch_queue_set_specific(_logQueue, kLogQueueSpecificKey, (void *)kLogQueueSpecificKey, NULL);
         _computeQueue = dispatch_queue_create("org.openvanilla.McBopomofoLM.slothe.compute", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        _correctionLog = [[SlothECorrectionLog alloc] initWithPath:(logPath != nil ? [logPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"corrections.jsonl"] : nil) defaults:nil];
         _commitWaitMilliseconds = 30;
         _prewarmIdleSeconds = 1.0;
         _minEncoderANECostPercent = 99.0;
@@ -1579,6 +1585,23 @@ static NSString *const kBundleIdentifierPrefix = @"org.openvanilla.inputmethod."
     return [[appSupport stringByAppendingPathComponent:folder] stringByAppendingPathComponent:@"Models"];
 }
 
++ (NSString *)correctionLogPathForBundleIdentifier:(NSString *)bundleID
+{
+    NSString *appSupport = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    if (appSupport == nil) {
+        appSupport = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+    }
+    NSString *folder;
+    if (bundleID.length == 0) {
+        folder = @"McBopomofoLM.unknown";
+    } else if ([bundleID hasPrefix:kBundleIdentifierPrefix] && bundleID.length > kBundleIdentifierPrefix.length) {
+        folder = [bundleID substringFromIndex:kBundleIdentifierPrefix.length];  // McBopomofoLM, McBopomofoLM.dev
+    } else {
+        folder = bundleID;
+    }
+    return [[appSupport stringByAppendingPathComponent:folder] stringByAppendingPathComponent:@"corrections.jsonl"];
+}
+
 + (NSString *)modelStoreRoot
 {
     if ([SlothERuntime runningUnderXCTest]) {
@@ -2151,6 +2174,7 @@ static SlothEModelStoreResult *WrapStoreResult(const McBopomofoSlothE::ModelStor
     dispatch_sync(_logQueue, ^{
         [self->_logHandle synchronizeAndReturnError:nil];
     });
+    [_correctionLog flush];  // v3.4q: its own queue
 }
 
 #pragma mark - Log file (log queue)

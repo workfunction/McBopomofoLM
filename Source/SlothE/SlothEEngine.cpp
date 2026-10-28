@@ -338,6 +338,25 @@ int32_t Vocabulary::charIdForCodePoint(uint32_t codePoint) const {
   return it == charsByCodePoint_.end() ? -1 : it->second;
 }
 
+std::string Vocabulary::charForId(int32_t id) const {
+  std::shared_ptr<const std::vector<std::string>> table;
+  {
+    std::lock_guard<std::mutex> lock(*idToCharMutex_);
+    if (idToChar_ == nullptr) {
+      auto built = std::make_shared<std::vector<std::string>>(
+          static_cast<size_t>(std::max<int32_t>(charCount_, 0)));
+      for (const auto& [ch, cid] : chars_) {
+        if (cid >= 0 && cid < charCount_ && cid != kUnkCharId) {
+          (*built)[static_cast<size_t>(cid)] = ch;
+        }
+      }
+      idToChar_ = built;
+    }
+    table = idToChar_;
+  }
+  return id >= 0 && static_cast<size_t>(id) < table->size() ? (*table)[static_cast<size_t>(id)] : std::string();
+}
+
 int32_t Vocabulary::charId(const std::string& utf8Char) const {
   auto it = chars_.find(utf8Char);
   return it == chars_.end() ? -1 : it->second;

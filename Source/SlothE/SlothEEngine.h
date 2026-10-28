@@ -65,6 +65,9 @@ class Vocabulary {
   int32_t charId(const std::string& utf8Char) const;
   // Same, by code point (every char2id key is one code point).
   int32_t charIdForCodePoint(uint32_t codePoint) const;
+  // v3.4q (correction log): the char of an id; "" for the shared UNK id, which has many chars, or an unknown id.
+  // The reverse table is made on first use and only read afterwards.
+  std::string charForId(int32_t id) const;
   bool isLegal(int32_t syllableId, int32_t charId) const;
   // Char ids legal for the syllable (its syl2legal row), ascending.
   void legalChars(int32_t syllableId, std::vector<int32_t>* out) const;
@@ -80,6 +83,8 @@ class Vocabulary {
   std::unordered_map<std::string, int32_t> syllables_;
   std::unordered_map<std::string, int32_t> chars_;
   std::unordered_map<uint32_t, int32_t> charsByCodePoint_;
+  mutable std::shared_ptr<const std::vector<std::string>> idToChar_;  // charForId; under idToCharMutex_
+  mutable std::shared_ptr<std::mutex> idToCharMutex_ = std::make_shared<std::mutex>();
   std::vector<uint8_t> mask_;
   int32_t syllableCount_ = 0;
   int32_t charCount_ = 0;

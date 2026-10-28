@@ -116,10 +116,18 @@ struct DecoderRequest {
 
 std::vector<DecoderRequest> BuildDecoderRequests(
     const std::vector<InWalkNode>& nodes, size_t topK);
+// v3.4q: what DecideDecoderPin worked out, for the correction log (reporting only).
+struct DecisionTrace {
+  bool scored = false;         // the scores were usable (finite, < 0)
+  std::vector<double> blend;   // b_k = enc_k + lambda * dec_k
+  size_t best = 0;             // index of the largest b_k
+  double prob = 0;             // softmax probability of `best`
+  bool pinned = false;
+};
 bool DecideDecoderPin(const DecoderRequest& request,
                       const std::vector<double>& decoderScores,
                       const DecoderParams& params, const VariantTable& variants,
-                      WalkPin* pin);
+                      WalkPin* pin, DecisionTrace* trace = nullptr);
 
 // walk2 neural term for `value` placed at positions start..start+len-1.
 double InWalkNeuralScore(const ForwardResult& r, const Vocabulary& vocab,
@@ -210,11 +218,15 @@ class SlothEGrid : public Formosa::Gramambular2::ReadingGrid {
   // pins: decoder decisions for a re-walk (walk2 --repin); the variant guard
   // still uses the unpinned stock walk as its baseline. detail: per node of
   // the returned walk (before pins are considered for the detail's own walk).
+  // appliedPins (v3.4q, correction log): when not null, receives which of `pins` were applied (indices into that
+  // vector), so the log can say who chose a char. Reporting only: nothing reads it to decide, and with nullptr
+  // (the log is off) nothing is recorded.
   WalkResult rescoredWalk(const ForwardResult& r, const Vocabulary& vocab,
                           const VariantTable& variants,
                           const InWalkParams& params, InWalkStats* stats,
                           const std::vector<WalkPin>* pins = nullptr,
-                          std::vector<InWalkNode>* detail = nullptr);
+                          std::vector<InWalkNode>* detail = nullptr,
+                          std::vector<size_t>* appliedPins = nullptr);
 
   // Deep copy (nodes included) for use on another thread; never shares node
   // state with this grid.

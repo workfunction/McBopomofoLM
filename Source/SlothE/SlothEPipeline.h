@@ -44,6 +44,27 @@ class DecoderScoreCache {
 
 enum class DecoderStage { kOff, kNone, kScored, kStale, kFailed };
 
+// v3.4q (correction log, reporting only): one decoder request of a pass, as it was decided.
+struct DecoderTraceEntry {
+  size_t start = 0;
+  size_t len = 0;
+  std::vector<std::string> values;  // the (up to topK) candidates, encoder order
+  std::vector<double> enc;          // their encoder terms
+  std::vector<double> dec;          // decoder scores; empty = no decision (not scored)
+  std::vector<double> blend;        // enc + lambda * dec (empty when not decided)
+  double prob = 0;                  // softmax probability of `best`
+  std::string best;                 // the value with the largest blend
+  std::string shown;                // the in-walk value (variant guard applied) the request was made for
+  std::string raw;                  // the in-walk value before the guard
+  std::string pin;                  // the pin this request produced ("" = none)
+  bool cached = false;              // the score came from the score cache
+  bool fallback = false;            // scored on the candidate alone (v3.4 over-length fallback)
+};
+struct DecoderTrace {
+  std::string pass;  // "key" (per-key gate) or "pause" (typing-pause gate)
+  std::vector<DecoderTraceEntry> entries;
+};
+
 struct PipelineResult {
   uint64_t generation = 0;
   bool skipped = false;       // never ran: already stale when it started
@@ -52,6 +73,7 @@ struct PipelineResult {
   bool decoderDone = false;   // decoder stage finished or not applicable
   DecoderStage decoderStage = DecoderStage::kOff;
   std::vector<WalkPin> pins;  // decoder decisions (final when decoderDone)
+  std::shared_ptr<const DecoderTrace> trace;  // v3.4q: set only when PipelineConfig::recordTrace
   double queueMs = 0;
   double forwardMs = 0;
   double decoderMs = 0;
@@ -83,6 +105,7 @@ struct PipelineConfig {
   InWalkParams inWalk;
   DecoderParams decoder;
   bool useDecoder = false;
+  bool recordTrace = false;  // v3.4q: keep each decoder request's numbers (correction log on)
   double debugDelayMs = 0;
   // v3.1a carried context (CarriedContext): syllables prepended to the
   // encoder pass, and committed text prepended to every decoder context.
@@ -158,6 +181,7 @@ struct PauseGateResult {
   // pass is authoritative for the whole buffer: an earlier per-key pin on a
   // node this pass did not pin is superseded.
   std::vector<WalkPin> pins;
+  std::shared_ptr<const DecoderTrace> trace;  // v3.4q: set only when PipelineConfig::recordTrace
   int requests = 0;           // nodes with >= 2 aligned candidates
   int decoderCalls = 0;       // model calls (cache misses)
   int decoderCached = 0;      // answered from the score cache

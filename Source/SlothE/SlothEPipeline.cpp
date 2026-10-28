@@ -86,6 +86,35 @@ bool PipelineSlot::waitFor(uint64_t generation, double timeoutMs,
 
 // ---------------------------------------------------------------- RunPipeline
 
+namespace {
+// v3.4q: the numbers of one decoder request for the correction log (never read by the pipeline).
+DecoderTraceEntry MakeTraceEntry(const DecoderRequest& request, const std::vector<double>* scores,
+                                 const DecisionTrace* decision, const std::string& pin, bool cached,
+                                 bool fallback) {
+  DecoderTraceEntry e;
+  e.start = request.start;
+  e.len = request.len;
+  e.values = request.values;
+  e.enc = request.enc;
+  e.shown = request.shown;
+  e.raw = request.raw;
+  e.pin = pin;
+  e.cached = cached;
+  e.fallback = fallback;
+  if (scores != nullptr) {
+    e.dec = *scores;
+  }
+  if (decision != nullptr && decision->scored) {
+    e.blend = decision->blend;
+    e.prob = decision->prob;
+    if (decision->best < request.values.size()) {
+      e.best = request.values[decision->best];
+    }
+  }
+  return e;
+}
+}  // namespace
+
 PipelineResult RunPipeline(Engine* engine, Decoder* decoder,
                            DecoderScoreCache* scoreCache, PipelineSlot* slot,
                            const PipelineConfig& config, uint64_t generation,
@@ -144,6 +173,11 @@ PipelineResult RunPipeline(Engine* engine, Decoder* decoder,
     return true;
   };
   std::vector<std::string> pinned(detail.size());  // v3.4: "" = no pin decided in this pass
+  std::shared_ptr<DecoderTrace> trace;
+  if (config.recordTrace) {
+    trace = std::make_shared<DecoderTrace>();
+    trace->pass = "key";
+  }
   // A newer key makes this job stale: it is dropped (not published, the slot keeps the encoder stage).
   auto dropIfStale = [&](bool cancelled = false) {
     if (!cancelled && !isStale()) {
@@ -173,12 +207,17 @@ PipelineResult RunPipeline(Engine* engine, Decoder* decoder,
       return result;  // right before the model call
     }
     std::vector<double> scores;
+    bool fromCache = false;
     if (scoreCache->lookup(input.context, input.texts, &scores)) {
       ++result.decoderCached;
+      fromCache = true;
     } else {
       DecoderCallStats stats;
       if (!decoder->score(input.context, input.texts, &scores, &stats)) {
         ++result.decoderNoDecision;
+        if (trace != nullptr) {
+          trace->entries.push_back(MakeTraceEntry(request, nullptr, nullptr, "", false, input.fallback));
+        }
         continue;  // did not fit the context or failed: no decision for this node
       }
       if (dropIfStale()) {
@@ -188,14 +227,20 @@ PipelineResult RunPipeline(Engine* engine, Decoder* decoder,
       scoreCache->store(input.context, input.texts, scores);
     }
     WalkPin pin;
-    if (DecideDecoderPin(request, scores, config.decoder, engine->variants(), &pin)) {
+    DecisionTrace decision;
+    bool decided = DecideDecoderPin(request, scores, config.decoder, engine->variants(), &pin, trace != nullptr ? &decision : nullptr);
+    if (decided) {
       pinned[request.node] = pin.value;
       result.pins.push_back(pin);
+    }
+    if (trace != nullptr) {
+      trace->entries.push_back(MakeTraceEntry(request, &scores, &decision, decided ? pin.value : "", fromCache, input.fallback));
     }
   }
   if (dropIfStale()) {
     return result;  // right before publishing
   }
+  result.trace = trace;
   result.decoderMs = MsSince(t0);
   result.decoderStage = requests.empty() ? DecoderStage::kNone : DecoderStage::kScored;
   result.decoderDone = true;
@@ -284,6 +329,11 @@ PauseGateResult RunPauseGate(Engine* engine, Decoder* decoder,
   std::vector<DecoderRequest> requests = BuildDecoderRequests(detail, config.decoder.topK);
   result.requests = static_cast<int>(requests.size());
   std::vector<std::string> pinnedValue(detail.size());  // "" = not pinned in this pass
+  std::shared_ptr<DecoderTrace> trace;
+  if (config.recordTrace) {
+    trace = std::make_shared<DecoderTrace>();
+    trace->pass = "pause";
+  }
   for (const DecoderRequest& request : requests) {
     if (isStale()) {
       result.stale = true;
@@ -304,23 +354,34 @@ PauseGateResult RunPauseGate(Engine* engine, Decoder* decoder,
       texts.push_back(v + right);
     }
     std::vector<double> scores;
+    bool fromCache = false;
     if (scoreCache->lookup(left, texts, &scores)) {
       ++result.decoderCached;
+      fromCache = true;
     } else {
       DecoderCallStats stats;
       if (decoder == nullptr || !decoder->score(left, texts, &scores, &stats)) {
         ++result.noDecision;
+        if (trace != nullptr) {
+          trace->entries.push_back(MakeTraceEntry(request, nullptr, nullptr, "", false, false));
+        }
         continue;
       }
       ++result.decoderCalls;
       scoreCache->store(left, texts, scores);
     }
     WalkPin pin;
-    if (DecideDecoderPin(request, scores, config.decoder, engine->variants(), &pin)) {
+    DecisionTrace decision;
+    bool decided = DecideDecoderPin(request, scores, config.decoder, engine->variants(), &pin, trace != nullptr ? &decision : nullptr);
+    if (decided) {
       pinnedValue[request.node] = pin.value;
       result.pins.push_back(pin);
     }
+    if (trace != nullptr) {
+      trace->entries.push_back(MakeTraceEntry(request, &scores, &decision, decided ? pin.value : "", fromCache, false));
+    }
   }
+  result.trace = trace;
   result.decoderMs = MsSince(t0);
   return result;
 }

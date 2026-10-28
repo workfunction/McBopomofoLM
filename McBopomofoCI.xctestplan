@@ -35,6 +35,8 @@
         "SlothEV34KeyHandlerTests",
         "V34nModelTests",
         "V34pModelTests",
+        "V34qModelTests",
+        "V34qPauseModelTests",
         "SlothEDecoderTests\/testDecoderScoresMatchCoreMLReference",
         "SlothEDecoderTests\/testEnginePathMatchesWalk2AprimeWithTheSameCoreMLModels",
         "SlothEDecoderTests\/testFullBufferContextFollowsThePinsDecidedToTheLeft",

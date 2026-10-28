@@ -88,7 +88,7 @@ SlothE 不改 Gramambular2 的資料結構，也不改網格裡的節點。它�
 
 - **compute queue**：序列，QoS user-interactive，所有模型呼叫都在這裡。`submitComputeJob` 最多讓一個工作排隊，新的工作取代還沒開始的舊工作（舊工作連同它持有的網格複本一起釋放），正在跑的不受影響（`Source/SlothE/SlothERuntime.mm:536`）。修正選字窗、停頓複查、修正項用 `submitSideComputeJob`，排在後面、不被取代。
 - **load queue**：序列，QoS utility，載入模型、lazy 函式、eager pass。
-- **log queue**：診斷記錄。
+- **log queue**：診斷記錄。（v3.4q 的改字記錄 `corrections.jsonl` 預設關閉，有自己的序列佇列，見 [DEVELOPMENT.md](DEVELOPMENT.md#改字記錄隱藏設定)。）
 
 ### 世代與過期
 
@@ -529,6 +529,7 @@ $$
 | Core ML 後端、放置檢查 | `Source/SlothE/SlothECoreML.{h,mm}` | `LoadCoreMLEncoder`、`LoadCoreMLDecoder`、`CheckPlacement`、`PlanANEPercent` |
 | runtime：佇列、載入、lazy、eager、標記、記錄 | `Source/SlothE/SlothERuntime.{h,mm}` | `SlothERuntime`（`submitComputeJob`、`_loadOnLoadQueue`、`_startEagerCompilePass`、`_consumeANECacheClearMarker`、`_prepareModelStore`） |
 | key handler 的接點 | `Source/KeyHandler.mm:2814`–`:4134` | `_slothEUpdateForCurrentGrid`、`_slothESubmitPipelineFromKey`、`_slothESettleWaiting`、`_slothECandidateOrder`、`_slothEStartTypoJob`、`_slothEPauseTimerFired`、`_slothEStartLegalJobAt` |
+| 改字記錄（v3.4q，隱藏設定） | `Source/SlothE/SlothECorrection.{h,mm}`、`Source/SlothE/SlothECorrectionLog.{h,mm}` | `CorrAttributeNodes`（每個詞是誰選的）、`CorrEncoderTop`、`CorrEventDictionary`、`SlothECorrectionLog`（寫檔）；key handler 的接點是 `KeyHandler.mm` 的 `_corr*` |
 | 偏好設定 | `Source/Preferences.swift:485`–`:600` | `slothERerankEnabled`、`slothEDecoderEnabled`、`slothEPauseGateEnabled`、`slothETypoEntryEnabled` |
 | 安裝 | `Source/InstallCommand.swift` | `prepareModels` |
 | 「再」雙胞胎詞 | `Source/Data/zai-twins.txt`、`Source/Data/curation/compilers/postprocess.py:132` | `add_twins` |
@@ -545,6 +546,7 @@ $$
 | 帶前文、修正選字窗（key handler） | `SlothECarriedContextTests`、`SlothETypoWindowTests`（`SlothEKeyHandlerTests.swift`） |
 | 停頓複查、修正項、英文模式 | `SlothEPauseGateTests`、`SlothETypoEntryTests`、`SlothEEnglishModeTests`（`SlothEV32Tests.swift`）、`SlothEV32ParityTests` |
 | v3.4 整句打分和「再」 | `SlothEV34KeyHandlerTests`、`SlothEV34PreferenceTests`（`SlothEV34Tests.swift`）、`SlothEV34EvalTests`（選用） |
+| 改字記錄 | `V34qWriterTests`、`V34qKeyHandlerTests`、`V34qModelTests`、`V34qPauseModelTests`（`V34qTests.swift`） |
 | 模型副本 | `SlothEModelStoreTests`、`V34pStoreRootTests`、`V34pInstallTests`、`V34pRuntimeStoreTests`、`V34pModelTests`、`V34pCacheHitTests`（預設跳過） |
 | 安裝、標記、eager pass | `V34nInstallCommandTests`、`V34nMarkerTests`、`V34nModelTests`、`ANEColdStartTests`（預設跳過） |
 

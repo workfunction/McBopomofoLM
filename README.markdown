@@ -89,7 +89,7 @@ ditto McBopomofoLM.app ~/Library/Input\ Methods/McBopomofoLM.app
 
 ## 隱私
 
-完全離線、不連網；你打的字不會寫入任何檔案。「寫入診斷記錄」預設關閉，打開時只記錄耗時和計數，記錄內容見 [DEVELOPMENT.md](DEVELOPMENT.md#診斷記錄)。
+完全離線、不連網；你打的字不會寫入任何檔案（除非你用隱藏設定打開改字記錄，見 [DEVELOPMENT.md](DEVELOPMENT.md#改字記錄隱藏設定)）。「寫入診斷記錄」預設關閉，打開時只記錄耗時和計數，記錄內容見 [DEVELOPMENT.md](DEVELOPMENT.md#診斷記錄)。
 
 ## 授權
 

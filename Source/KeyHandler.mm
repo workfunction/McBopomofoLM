@@ -29,6 +29,7 @@
 #import "UTF8Helper.h"
 #import "UserOverrideModel.h"
 #import "reading_grid.h"
+#import "SlothECorrection.h"
 #import "SlothERuntime.h"
 #import "SlothETypo.h"
 #import "SlothEWalk.h"
@@ -172,6 +173,31 @@ struct SlothELegalJob {
     std::shared_ptr<SlothELegalJob> _slothLegalJob;
     std::shared_ptr<SlothELegalJob> _slothLegalShownJob;
     NSUInteger _slothLegalJobsStarted;
+
+    // v3.4q correction log (opt-in: hidden preference SlothECorrectionLogEnabled), main thread. Nothing below is
+    // touched while the log is off except the cached switch (`_corrOn`) and a few emptiness checks.
+    BOOL _corrDirty;                          // some log state has been kept (dropped at a buffer start with the log off)
+    uint64_t _corrBuf;                        // this composing buffer's id (0 = no event yet)
+    size_t _corrPicks;                        // events of this buffer
+    size_t _corrDeletes;
+    std::vector<McBopomofoSlothE::WalkPin> _corrShownPins;  // the pins the walk on screen applied
+    std::vector<std::weak_ptr<Formosa::Gramambular2::ReadingGrid::Node>> _corrOverrideNodes;  // fixed by the user-override model
+    std::shared_ptr<const McBopomofoSlothE::DecoderTrace> _corrTrace;  // the decoder requests of the last applied pass ...
+    std::vector<std::string> _corrTraceReadings;                        // ... for these readings
+    NSString *_corrPickWindow;                // the selection being applied (nil = candidate window)
+    BOOL _corrSuppressPick;                   // a pick applied through fixNode that its caller logs itself
+    std::vector<std::pair<std::string, std::string>> _corrWindow;  // (reading, value) of the window on screen, in order
+    uint64_t _corrPendingPick;                // the pick whose pick_result is due (0 = none)
+    uint64_t _corrPendingGeneration;
+    std::shared_ptr<McBopomofoSlothE::CorrSnapshot> _corrPendingShown;  // the buffer right after that pick (provisional)
+    std::shared_ptr<McBopomofoSlothE::CorrSnapshot> _corrCleared;       // the buffer clear() emptied, until its commit
+    size_t _corrClearedPicks;
+    size_t _corrClearedDeletes;
+    std::vector<McBopomofoSlothE::CorrTailChar> _corrTail;  // the last committed chars, with who chose them
+    BOOL _corrHasCommit;
+    double _corrLastCommitAt;                 // _slothEClock() of the last buffer commit
+    std::string _corrLastCommitText;
+    McBopomofoSlothE::CorrRetypeState _corrRetype;  // Backspaces on the empty buffer after a commit
 }
 
 @synthesize delegate = _delegate;
@@ -309,12 +335,21 @@ struct SlothELegalJob {
 
     size_t actualCursor = self.actualCandidateCursorIndex;
     Formosa::Gramambular2::ReadingGrid::Candidate candidate(reading.UTF8String, value.UTF8String);
+    // v3.4q: the buffer as it stood (with who chose each char) before the pick
+    std::shared_ptr<McBopomofoSlothE::CorrSnapshot> corrBefore;
+    BOOL corr = [self _corrOn];
+    if (corr) {
+        corrBefore = std::make_shared<McBopomofoSlothE::CorrSnapshot>([self _corrSnapshot:NO]);
+    }
     if (!_grid->overrideCandidate(actualCursor, candidate)) {
         return;
     }
     [self _slothEDropStickyPinsForPickAt:actualCursor reading:reading];
 
     [self _walk];
+    if (corr) {
+        [self _corrNotePickBefore:corrBefore reading:reading value:value actualCursor:actualCursor];
+    }
 
     // Update the user override model if warranted.
     size_t accumulatedCursor = 0;
@@ -366,6 +401,10 @@ struct SlothELegalJob {
     // do the override, the nodes that represent A and D may not carry the same
     // values after the next walk, since the underlying reading is now a-bcef-d
     // and that does not necessary guarantee that A and D will be there.
+    std::shared_ptr<McBopomofoSlothE::CorrSnapshot> corrBefore;  // v3.4q
+    if ([self _corrOn]) {
+        corrBefore = std::make_shared<McBopomofoSlothE::CorrSnapshot>([self _corrSnapshot:NO]);
+    }
     std::vector<std::string> originalNodeValues = McBopomofo::Split((*nodeIter)->value());
     if (originalNodeValues.size() == (*nodeIter)->spanningLength()) {
         // Only performs this if the condition is satisfied.
@@ -425,6 +464,9 @@ struct SlothELegalJob {
     }
 
     [self _walk];
+    if (corrBefore != nullptr) {
+        [self _corrNoteAssociatedPickBefore:corrBefore start:actualPrefixCursorIndex phrase:associatedPhraseValue];
+    }
     // Cursor is already at accumulatedCursor, so no more work here.
 }
 
@@ -434,6 +476,7 @@ struct SlothELegalJob {
     // so slothENoteCommittedText can carry its (reading, char) pairs.
     _slothClearedChars = McBopomofoSlothE::CommittedChars(_latestWalk, _grid->readingSeparator());
     _slothClearedText = McBopomofoSlothE::WalkText(_latestWalk);
+    [self _corrBufferCleared];  // v3.4q: before the grid goes
     [self _slothECancelTypoJob:YES];  // v3.1b.1: a cleared grid (commit, field switch) ends its scores
     _bpmfReadingBuffer->clear();
     _grid->clear();
@@ -520,6 +563,9 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
         }
     }
     BOOL bufferWasEmpty = _grid->length() == 0 && _bpmfReadingBuffer->isEmpty();
+    if (bufferWasEmpty && _corrBuf != 0) {
+        [self _corrBufferAbandoned];  // v3.4q: a buffer that was deleted away, not committed
+    }
     if (bufferWasEmpty && ([inState isKindOfClass:[InputStateEmpty class]] || [inState isKindOfClass:[InputStateEmptyIgnoringPreviousState class]])) {
         [self _slothECarriedContextKey:input];
     }
@@ -539,6 +585,7 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
         if ([self _activeSlothEEngine] != nullptr) {
             [runtime prewarmIfIdle];
         }
+        [self _corrBufferStarted];  // v3.4q: follow the hidden switch
         [runtime noteBufferStartWithContextLength:_slothCarried.size() reset:(_slothPendingReset != nil ? _slothPendingReset : @"none") selection:_slothSelection client:_slothEClientID passThrough:_slothPassThrough];
         _slothPendingReset = nil;
         _slothSelection = @"na";
@@ -804,7 +851,10 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
             McBopomofo::UserOverrideModel::Suggestion suggestion = _userOverrideModel->suggest(_latestWalk, self.actualCandidateCursorIndex, [NSDate date].timeIntervalSince1970);
             if (!suggestion.empty()) {
                 Formosa::Gramambular2::ReadingGrid::Node::OverrideType type = suggestion.forceHighScoreOverride ? Formosa::Gramambular2::ReadingGrid::Node::OverrideType::kOverrideValueWithHighScore : Formosa::Gramambular2::ReadingGrid::Node::OverrideType::kOverrideValueWithScoreFromTopUnigram;
-                _grid->overrideCandidate(self.actualCandidateCursorIndex, suggestion.candidate, type);
+                BOOL suggested = _grid->overrideCandidate(self.actualCandidateCursorIndex, suggestion.candidate, type);
+                if (suggested) {
+                    [self _corrNoteOverrideSuggestion];  // v3.4q: who chose this node
+                }
                 [self _walk];
             }
         }
@@ -1156,7 +1206,9 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
 
     InputStateCandidate *candidate = candidates[currentIndex];
     size_t originalCursorIndex = _grid->cursor();
+    _corrPickWindow = @"tab";  // v3.4q
     [self fixNodeWithReading:candidate.reading value:candidate.value originalCursorIndex:originalCursorIndex useMoveCursorAfterSelectionSetting:NO];
+    _corrPickWindow = nil;
     InputStateInputting *inputting = (InputStateInputting *)[self buildInputtingState];
     stateCallback(inputting);
     return YES;
@@ -1357,6 +1409,7 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
         _bpmfReadingBuffer->clear();
     } else if (_bpmfReadingBuffer->isEmpty()) {
         if (_grid->cursor()) {
+            [self _corrNoteDeleteKey:@"backspace" position:_grid->cursor() - 1];  // v3.4q
             _grid->deleteReadingBeforeCursor();
             [self _walk];
         } else {
@@ -1386,6 +1439,7 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
 
     if (_bpmfReadingBuffer->isEmpty()) {
         if (_grid->cursor() != _grid->length()) {
+            [self _corrNoteDeleteKey:@"delete" position:_grid->cursor()];  // v3.4q
             _grid->deleteReadingAfterCursor();
             [self _walk];
             InputStateInputting *inputting = (InputStateInputting *)[self buildInputtingState];
@@ -2813,6 +2867,10 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
 
 - (void)_walk
 {
+    if (_corrPendingPick != 0) {
+        [self _corrResolvePending:@"stale" usingPickShown:YES];  // the grid changed before the pick's pass came back
+    }
+    _corrShownPins.clear();  // v3.4q: the plain walk applies no pins
     auto start = std::chrono::steady_clock::now();
     _latestWalk = _grid->walk();
     [_slothERuntime noteStockWalkMilliseconds:std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()];
@@ -2952,9 +3010,16 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
 - (InputStateChoosingTypoCorrection *)_slothETypoStateWithEntries:(const std::vector<McBopomofoSlothE::TypoEntry> &)entries source:(const std::string &)source typed:(const std::string &)typed useVerticalMode:(BOOL)useVerticalMode
 {
     NSMutableArray<InputStateCandidate *> *candidates = [NSMutableArray array];
+    BOOL corr = [self _corrOn];
+    if (corr) {
+        _corrWindow.clear();
+    }
     for (const auto &e : entries) {
         NSString *value = @(e.value.c_str());
         [candidates addObject:[[InputStateCandidate alloc] initWithReading:@(e.reading.c_str()) value:value displayText:value rawValue:value]];
+        if (corr) {
+            _corrWindow.emplace_back(e.reading, e.value);
+        }
     }
     InputStateInputting *inputting = (InputStateInputting *)[self buildInputtingState];
     return [[InputStateChoosingTypoCorrection alloc] initWithComposingBuffer:inputting.composingBuffer cursorIndex:inputting.cursorIndex candidates:candidates useVerticalMode:useVerticalMode typedReading:@(typed.c_str()) source:@(source.c_str())];
@@ -3025,17 +3090,30 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
 {
     [self _slothENoteTypoClosed:[NSString stringWithFormat:@"%ld", (long)rank + 1]];
     [self _slothECancelTypoJob:YES];
+    // v3.4q: the buffer before the corrected syllable goes in, and the illegal reading that was typed
+    BOOL corr = [self _corrOn];
+    std::shared_ptr<McBopomofoSlothE::CorrSnapshot> corrBefore;
+    std::string typed;
+    if (corr) {
+        corrBefore = std::make_shared<McBopomofoSlothE::CorrSnapshot>([self _corrSnapshot:NO]);
+        typed = _bpmfReadingBuffer->syllable().composedString();
+    }
     _bpmfReadingBuffer->clear();
     _grid->insertReading(reading.UTF8String);
     [self _walk];
     size_t node = _grid->cursor() - 1;  // the syllable just inserted
     if (static_cast<size_t>(self.actualCandidateCursorIndex) == node) {
         // as a user pick of that char (override + user override model)
+        _corrSuppressPick = corr;  // logged below as a typo-window pick
         [self fixNodeWithReading:reading value:value originalCursorIndex:_grid->cursor() useMoveCursorAfterSelectionSetting:NO];
+        _corrSuppressPick = NO;
     } else {
         Formosa::Gramambular2::ReadingGrid::Candidate candidate(reading.UTF8String, value.UTF8String);
         _grid->overrideCandidate(node, candidate);
         [self _walk];
+    }
+    if (corr) {
+        [self _corrNoteTypoPickBefore:corrBefore typed:typed reading:reading value:value rank:rank node:node];
     }
 }
 
@@ -3075,6 +3153,7 @@ static const NSInteger kSlothESelectionMaxLocation = 1 << 30;  // larger = bogus
 - (void)slothENoteCommittedText:(NSString *)text insertedLength:(NSInteger)insertedLength
 {
     std::string t = text.UTF8String != nullptr ? text.UTF8String : "";
+    [self _corrNoteCommittedText:t];  // v3.4q
     std::vector<McBopomofoSlothE::CarriedChar> chars = (!t.empty() && t == _slothClearedText) ? _slothClearedChars : McBopomofoSlothE::TextChars(t);
     _slothClearedChars.clear();
     _slothClearedText.clear();
@@ -3094,6 +3173,7 @@ static const NSInteger kSlothESelectionMaxLocation = 1 << 30;  // larger = bogus
         _slothLastReset = reason;
     }
     _slothCarried.clear();
+    [self _corrCarriedContextReset:reason];  // v3.4q
     _slothContextHasGaps = NO;  // any reset: the context starts again, whole
     _slothExpectedLocation = NSNotFound;
     [self _slothEDropProvisionalBase];
@@ -3179,11 +3259,13 @@ static NSMutableSet<NSString *> *SlothESelectionOffClients(void)
     if (input.isCommandHold || input.isControlHold || input.isOptionHold) {
         [self slothEResetCarriedContext:@"key"];
     } else if (charCode == 8 && _slothContextHasGaps) {
+        [self _corrNoteBackspaceInEmptyBuffer];  // v3.4q: the app deletes a char we cannot name; the log notes it first
         // v3.2g: the context holds gaps (chars the app inserted that it does not have, in an order we do not
         // track), so we cannot tell which char this Backspace deletes: popping the last carried char could drop
         // a char the app still has. Drop the whole context instead (empty is always correct).
         [self slothEResetCarriedContext:@"unverified_backspace"];
     } else if (charCode == 8) {
+        [self _corrNoteBackspaceInEmptyBuffer];  // v3.4q
         NSString *popped = @(_slothCarried.popLast().c_str());
         NSInteger units = static_cast<NSInteger>(popped.length);
         if (_slothExpectedLocation != NSNotFound && _slothExpectedLocation >= units) {
@@ -3223,6 +3305,7 @@ static NSMutableSet<NSString *> *SlothESelectionOffClients(void)
         return;
     }
     _slothCarried.commit(McBopomofoSlothE::TextChars(input.inputText.UTF8String), _slothEClock());
+    [self _corrPushTailText:input.inputText.UTF8String src:"literal" buf:0];  // v3.4q
     _slothExpectedLocation += 1;
     [self _slothEDropProvisionalBase];
 }
@@ -3288,7 +3371,13 @@ static NSMutableSet<NSString *> *SlothESelectionOffClients(void)
 {
     auto start = std::chrono::steady_clock::now();
     McBopomofoSlothE::InWalkStats stats;
-    _latestWalk = _grid->rescoredWalk(*encoder, engine->vocabulary(), engine->variants(), [_slothERuntime inWalkParams], &stats, pins.empty() ? nullptr : &pins);
+    std::vector<size_t> appliedPins;  // v3.4q: which pins the walk applied, only while the correction log is on
+    BOOL corr = !pins.empty() && [self _corrOn];
+    _latestWalk = _grid->rescoredWalk(*encoder, engine->vocabulary(), engine->variants(), [_slothERuntime inWalkParams], &stats, pins.empty() ? nullptr : &pins, nullptr, corr ? &appliedPins : nullptr);
+    _corrShownPins.clear();
+    for (size_t index : appliedPins) {
+        _corrShownPins.push_back(pins[index]);
+    }
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
@@ -3305,6 +3394,10 @@ static NSMutableSet<NSString *> *SlothESelectionOffClients(void)
     _slothLastReadings = _grid->readings();
     _slothLastEncoder = result.encoder;
     _slothLastPins = pins;
+    if ([self _corrOn]) {  // v3.4q: the decoder's numbers behind what is on screen
+        _corrTrace = result.trace;
+        _corrTraceReadings = _slothLastReadings;
+    }
     return ms;
 }
 
@@ -3369,6 +3462,7 @@ static NSMutableSet<NSString *> *SlothESelectionOffClients(void)
     config.inWalk = [runtime inWalkParams];
     config.decoder = [runtime decoderParams];
     config.useDecoder = [self _slothEDecoderActive];
+    config.recordTrace = [self _corrOn];  // v3.4q
     config.debugDelayMs = runtime.debugComputeDelayMilliseconds;
     config.encoderContext = _slothCarried.encoderReadings();
     config.decoderContext = _slothCarried.decoderText();
@@ -3420,6 +3514,9 @@ static NSString *SlothEDecoderStageName(McBopomofoSlothE::DecoderStage stage)
     NSString *decoderStage = SlothEDecoderStageName(result.decoderStage);
     auto note = ^(NSString *outcome, double inWalkMs, double e2eMs) {
         [runtime noteAsyncResult:outcome bufferLength:length queueMilliseconds:result.queueMs forwardMilliseconds:result.forwardMs decoderMilliseconds:result.decoderMs decoderCalls:result.decoderCalls pins:static_cast<NSInteger>(result.pins.size()) decoder:decoderStage inWalkMilliseconds:inWalkMs endToEndMilliseconds:e2eMs];
+        if (self->_corrPendingPick != 0 && result.generation == self->_corrPendingGeneration) {  // v3.4q: the pick's own pass
+            [self _corrResolvePending:outcome usingPickShown:NO];
+        }
     };
     if (result.skipped) {
         note(@"skipped", 0, -1);
@@ -3594,6 +3691,7 @@ static NSInteger SlothEChangedChars(const std::string &before, const std::string
     config.inWalk = [runtime inWalkParams];
     config.decoder = McBopomofoSlothE::DecoderParams::V2();  // v3.4: the pause gate keeps its v3.2a rule (lambda 2); off by default
     config.useDecoder = YES;
+    config.recordTrace = [self _corrOn];  // v3.4q
     config.encoderContext = _slothCarried.encoderReadings();
     config.decoderContext = _slothCarried.decoderText();
     std::shared_ptr<McBopomofoSlothE::SlothEGrid> snapshot = _grid->snapshot();
@@ -3655,6 +3753,7 @@ static NSInteger SlothEChangedChars(const std::string &before, const std::string
     applied.encoder = result.encoder;
     applied.decoderDone = true;
     applied.decoderStage = McBopomofoSlothE::DecoderStage::kScored;
+    applied.trace = result.trace;
     [self _slothEApplyPipelineResult:applied engine:engine];
     _slothPauseGenerationDone = _slothGeneration;
     std::string after = McBopomofoSlothE::WalkText(_latestWalk);
@@ -3893,12 +3992,539 @@ static NSUInteger SlothECandidatePageSize(void)
     size_t pos = job->pos;
     [self _slothEDropStickyPinsFrom:pos];
     [self _slothEResetLegalEntry];
+    std::shared_ptr<McBopomofoSlothE::CorrSnapshot> corrBefore;  // v3.4q
+    if ([self _corrOn]) {
+        corrBefore = std::make_shared<McBopomofoSlothE::CorrSnapshot>([self _corrSnapshot:NO]);
+    }
     _grid->setCursor(pos + 1);
     _grid->deleteReadingBeforeCursor();
     _grid->insertReading(corrected);  // the cursor is at pos + 1 again
     _grid->setCursor(std::min(static_cast<size_t>(std::max<NSInteger>(originalCursorIndex, 0)), _grid->length()));
     [self _walk];
+    if (corrBefore != nullptr) {
+        [self _corrNoteLegalTypoPickBefore:corrBefore position:pos reading:reading slot:slot];
+    }
     [self _slothESchedulePauseGate];
+}
+
+#pragma mark - SlothE correction log (v3.4q)
+
+// The opt-in log of the user's corrections (hidden preference SlothECorrectionLogEnabled, default off; see
+// SlothECorrectionLog.h and SlothECorrection.h). All of it is reporting: it reads the state of the walk on screen
+// and changes nothing the input method shows or decides. Everything is guarded by `_corrOn`, one cached Bool.
+
+static const McBopomofoSlothE::CorrNode *CorrNodeAt(const McBopomofoSlothE::CorrSnapshot &snap, size_t cursor)
+{
+    for (const auto &n : snap.nodes) {
+        if (cursor >= n.start && cursor < n.start + n.len) {
+            return &n;
+        }
+    }
+    return snap.nodes.empty() ? nullptr : &snap.nodes.back();  // the cursor at the end: the last node
+}
+
+- (BOOL)_corrOn
+{
+    BOOL on = _slothERuntime.correctionLog.enabled;
+    if (on) {
+        _corrDirty = YES;  // everything that keeps log state asks first
+    }
+    return on;
+}
+
+- (BOOL)_corrIsOverrideSuggestion:(const Formosa::Gramambular2::ReadingGrid::NodePtr &)node
+{
+    for (const auto &weak : _corrOverrideNodes) {
+        if (weak.lock() == node) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// The buffer as it is on screen: readings, text, carried context and who chose each node.
+- (McBopomofoSlothE::CorrSnapshot)_corrSnapshot:(BOOL)assignBuffer
+{
+    McBopomofoSlothE::CorrSnapshot snap;
+    if (assignBuffer && _corrBuf == 0) {
+        _corrBuf = [_slothERuntime.correctionLog nextBufferID];
+    }
+    snap.buf = _corrBuf;
+    if (_slothEClientID.length > 0) {
+        snap.app = _slothEClientID.UTF8String;
+    }
+    snap.ai = [self _slothEStateName].UTF8String;
+    snap.readings = _grid->readings();
+    snap.ctx = _slothCarried.decoderText();
+    Formosa::Gramambular2::ReadingGrid::WalkResult stock = _grid->walk();
+    snap.nodes = McBopomofoSlothE::CorrAttributeNodes(
+        _latestWalk, stock, _corrShownPins,
+        [self](const Formosa::Gramambular2::ReadingGrid::NodePtr &node) { return [self _corrIsOverrideSuggestion:node] == YES; },
+        _grid->readingSeparator());
+    for (const auto &n : snap.nodes) {
+        snap.shown += n.text;
+    }
+    return snap;
+}
+
+- (McBopomofoSlothE::CorrEvent)_corrEvent:(const char *)kind snapshot:(McBopomofoSlothE::CorrSnapshot)snap
+{
+    McBopomofoSlothE::CorrEvent e;
+    e.kind = kind;
+    e.id = [_slothERuntime.correctionLog nextEventID];
+    e.snap = std::move(snap);
+    return e;
+}
+
+// The block (and the event it builds from) belongs to the writer's queue from here on.
+- (void)_corrEmit:(const McBopomofoSlothE::CorrEvent &)event
+{
+    McBopomofoSlothE::CorrEvent copy = event;
+    [_slothERuntime.correctionLog enqueueEvent:^NSDictionary<NSString *, id> * {
+        return McBopomofoSlothE::CorrEventDictionary(copy);
+    }];
+}
+
+- (void)_corrResetState
+{
+    _corrDirty = NO;
+    _corrBuf = 0;
+    _corrPicks = 0;
+    _corrDeletes = 0;
+    _corrShownPins.clear();
+    _corrOverrideNodes.clear();
+    _corrTrace.reset();
+    _corrTraceReadings.clear();
+    _corrPickWindow = nil;
+    _corrSuppressPick = NO;
+    _corrWindow.clear();
+    _corrPendingPick = 0;
+    _corrPendingShown.reset();
+    _corrCleared.reset();
+    _corrTail.clear();
+    _corrHasCommit = NO;
+    _corrRetype = McBopomofoSlothE::CorrRetypeState();
+}
+
+// The first key of a composing buffer. The switch is the log's cached value (KVO follows the defaults key, and a client
+// activation reads it again; nothing is read from the defaults here). With the log off, what an earlier session
+// left is dropped once (`_corrDirty`); with it on, the previous buffer's commit, if there was one, is long done.
+- (void)_corrBufferStarted
+{
+    if (![self _corrOn]) {
+        if (_corrDirty) {
+            [self _corrResetState];
+        }
+    } else if (_corrCleared != nullptr) {
+        _corrCleared.reset();
+    }
+}
+
+// clear(): the buffer goes. Keeps what the commit needs (it comes after this, from the controller), settles a
+// pick_result that is still due, and starts the next buffer's counters.
+- (void)_corrBufferCleared
+{
+    if (![self _corrOn]) {
+        if (_corrCleared != nullptr) {
+            _corrCleared.reset();
+        }
+        return;
+    }
+    if (_corrPendingPick != 0) {
+        [self _corrResolvePending:@"cleared" usingPickShown:NO];
+    }
+    _corrCleared.reset();
+    if (_grid->length() > 0) {
+        _corrCleared = std::make_shared<McBopomofoSlothE::CorrSnapshot>([self _corrSnapshot:YES]);
+        _corrClearedPicks = _corrPicks;
+        _corrClearedDeletes = _corrDeletes;
+    }
+    _corrBuf = 0;
+    _corrPicks = 0;
+    _corrDeletes = 0;
+    _corrShownPins.clear();
+    _corrOverrideNodes.clear();
+    _corrWindow.clear();
+    _corrPickWindow = nil;
+}
+
+// The buffer was emptied by Backspace / Delete (no clear(), no commit): its events end here.
+- (void)_corrBufferAbandoned
+{
+    if (_corrPendingPick != 0) {
+        [self _corrResolvePending:@"cleared" usingPickShown:NO];
+    }
+    _corrBuf = 0;
+    _corrPicks = 0;
+    _corrDeletes = 0;
+    _corrShownPins.clear();
+    _corrOverrideNodes.clear();
+    _corrWindow.clear();
+    _corrPickWindow = nil;
+}
+
+// The user-override model just fixed the node at the cursor ("remembered picks"): it is that model's choice,
+// not the user's, until the user picks on it.
+- (void)_corrNoteOverrideSuggestion
+{
+    if (![self _corrOn]) {
+        return;
+    }
+    auto node = _grid->findInSpan(static_cast<size_t>(self.actualCandidateCursorIndex), [](const Formosa::Gramambular2::ReadingGrid::NodePtr &n) {
+        return n->isOverridden();
+    });
+    if (node.has_value()) {
+        _corrOverrideNodes.push_back(*node);
+    }
+}
+
+// After a pick the nodes it reset, and the node it fixed, are not the override model's any more.
+- (void)_corrForgetOverrideNodesNotIn:(const Formosa::Gramambular2::ReadingGrid::NodePtr &)picked
+{
+    _corrOverrideNodes.erase(std::remove_if(_corrOverrideNodes.begin(), _corrOverrideNodes.end(),
+                                 [&picked](const std::weak_ptr<Formosa::Gramambular2::ReadingGrid::Node> &weak) {
+                                     auto node = weak.lock();
+                                     return node == nullptr || !node->isOverridden() || node == picked;
+                                 }),
+        _corrOverrideNodes.end());
+}
+
+// A candidate / Tab pick, just applied (the grid is re-walked). `before` is the buffer as it was.
+- (void)_corrNotePickBefore:(const std::shared_ptr<McBopomofoSlothE::CorrSnapshot> &)before reading:(NSString *)reading value:(NSString *)value actualCursor:(size_t)actualCursor
+{
+    size_t accumulated = 0;
+    auto it = _latestWalk.findNodeAt(actualCursor, &accumulated);
+    Formosa::Gramambular2::ReadingGrid::NodePtr picked = it != _latestWalk.nodes.cend() ? *it : nullptr;
+    [self _corrForgetOverrideNodesNotIn:picked];
+    if (_corrSuppressPick || before == nullptr || picked == nullptr) {
+        return;
+    }
+    const McBopomofoSlothE::CorrNode *old = CorrNodeAt(*before, actualCursor);
+    if (old == nullptr || old->src == "literal") {
+        return;  // punctuation, English letters, keypad: not a correction of what the models chose
+    }
+    size_t len = picked->spanningLength();
+    int rank = -1;
+    std::string r = reading.UTF8String;
+    std::string v = value.UTF8String;
+    for (size_t i = 0; i < _corrWindow.size(); ++i) {
+        if (_corrWindow[i].first == r && _corrWindow[i].second == v) {
+            rank = static_cast<int>(i);
+            break;
+        }
+    }
+    std::vector<std::string> top5;
+    for (size_t i = 0; i < _corrWindow.size() && i < 5; ++i) {
+        top5.push_back(_corrWindow[i].second);
+    }
+    NSString *window = _corrPickWindow != nil ? _corrPickWindow : @"candidate";
+    [self _corrFinishPick:*before window:window.UTF8String start:accumulated - len len:len old:*old to:picked->value() rank:rank top5:top5 fromReading:"" toReading:"" withModels:YES];
+}
+
+// A phrase picked from the associated-phrases window. `start`: the prefix's position.
+- (void)_corrNoteAssociatedPickBefore:(const std::shared_ptr<McBopomofoSlothE::CorrSnapshot> &)before start:(size_t)start phrase:(const std::string &)phrase
+{
+    const McBopomofoSlothE::CorrNode *old = CorrNodeAt(*before, start);
+    // the phrase is one node of the walk now (the pick fixes it as a whole)
+    size_t accumulated = 0;
+    auto it = _latestWalk.findNodeAt(start, &accumulated);
+    size_t phraseStart = old != nullptr ? old->start : start;
+    size_t phraseLen = McBopomofoSlothE::Utf8Length(phrase);
+    if (it != _latestWalk.nodes.cend() && (*it)->value() == phrase) {
+        phraseLen = (*it)->spanningLength();
+        phraseStart = accumulated - phraseLen;
+    }
+    size_t position = 0;
+    for (const auto &node : _latestWalk.nodes) {  // the nodes the phrase now covers are the user's
+        size_t end = position + node->spanningLength();
+        if (position < phraseStart + phraseLen && end > phraseStart) {
+            [self _corrForgetOverrideNodesNotIn:node];
+        }
+        position = end;
+    }
+    if (old == nullptr || old->src == "literal") {
+        return;
+    }
+    [self _corrFinishPick:*before window:"associated" start:phraseStart len:phraseLen old:*old to:phrase rank:-1 top5:std::vector<std::string>() fromReading:"" toReading:"" withModels:NO];
+}
+
+// A syllable picked in the window of an illegal reading: the reading is inserted with the char fixed.
+- (void)_corrNoteTypoPickBefore:(const std::shared_ptr<McBopomofoSlothE::CorrSnapshot> &)before typed:(const std::string &)typed reading:(NSString *)reading value:(NSString *)value rank:(NSInteger)rank node:(size_t)node
+{
+    size_t accumulated = 0;
+    auto it = _latestWalk.findNodeAt(node, &accumulated);
+    [self _corrForgetOverrideNodesNotIn:(it != _latestWalk.nodes.cend() ? *it : nullptr)];
+    if (before == nullptr) {
+        return;
+    }
+    McBopomofoSlothE::CorrNode old;  // the illegal reading as typed is not a node of any walk
+    old.start = node;
+    old.len = 0;
+    old.text = typed;
+    old.src = "typed";
+    std::vector<std::string> top5;
+    for (size_t i = 0; i < _corrWindow.size() && i < 5; ++i) {
+        top5.push_back(_corrWindow[i].second);
+    }
+    [self _corrFinishPick:*before window:"typo" start:node len:1 old:old to:value.UTF8String rank:static_cast<int>(rank) top5:top5 fromReading:typed toReading:reading.UTF8String withModels:NO];
+}
+
+// The correction entry of a legal-but-wrong syllable was picked: its reading replaced the typed one.
+- (void)_corrNoteLegalTypoPickBefore:(const std::shared_ptr<McBopomofoSlothE::CorrSnapshot> &)before position:(size_t)pos reading:(NSString *)reading slot:(NSInteger)slot
+{
+    size_t accumulated = 0;
+    auto it = _latestWalk.findNodeAt(pos, &accumulated);
+    Formosa::Gramambular2::ReadingGrid::NodePtr now = it != _latestWalk.nodes.cend() ? *it : nullptr;
+    const McBopomofoSlothE::CorrNode *old = CorrNodeAt(*before, pos);
+    if (old == nullptr || now == nullptr) {
+        return;
+    }
+    std::vector<std::string> top5;
+    for (size_t i = 0; i < _corrWindow.size() && i < 5; ++i) {
+        top5.push_back(_corrWindow[i].second);
+    }
+    std::string typed = pos < before->readings.size() ? before->readings[pos] : std::string();
+    [self _corrFinishPick:*before window:"legal_typo" start:accumulated - now->spanningLength() len:now->spanningLength() old:*old to:now->value() rank:static_cast<int>(slot) top5:top5 fromReading:typed toReading:reading.UTF8String withModels:NO];
+}
+
+// Builds and sends the pick event, and arms its pick_result.
+- (void)_corrFinishPick:(const McBopomofoSlothE::CorrSnapshot &)before window:(const char *)window start:(size_t)start len:(size_t)len old:(const McBopomofoSlothE::CorrNode &)old to:(const std::string &)to rank:(int)rank top5:(std::vector<std::string>)top5 fromReading:(const std::string &)fromReading toReading:(const std::string &)toReading withModels:(BOOL)withModels
+{
+    McBopomofoSlothE::CorrSnapshot snap = before;
+    if (_corrBuf == 0) {
+        _corrBuf = [_slothERuntime.correctionLog nextBufferID];
+    }
+    snap.buf = _corrBuf;
+    McBopomofoSlothE::CorrEvent e = [self _corrEvent:"pick" snapshot:std::move(snap)];
+    e.window = window;
+    e.start = start;
+    e.len = len;
+    e.fromStart = old.start;
+    e.fromLen = old.len;
+    e.from = old.text;
+    e.fromSrc = old.src;
+    e.to = to;
+    e.rank = rank;
+    e.top5 = std::move(top5);
+    e.fromReading = fromReading;
+    e.toReading = toReading;
+    if (withModels) {
+        McBopomofoSlothE::Engine *engine = [self _activeSlothEEngine];
+        if (engine != nullptr) {
+            std::vector<std::string> carried = _slothCarried.encoderReadings();
+            std::shared_ptr<const McBopomofoSlothE::ForwardResult> result = engine->lookup(e.snap.readings, &carried);
+            if (result != nullptr && result->length() == e.snap.readings.size()) {
+                std::vector<std::string> shownAt(e.snap.readings.size());  // the shown char at each position, "" where unknown
+                for (const auto &n : e.snap.nodes) {
+                    std::vector<std::string> chars = McBopomofoSlothE::Utf8Chars(n.text);
+                    for (size_t k = 0; chars.size() == n.len && k < n.len && n.start + k < shownAt.size(); ++k) {
+                        shownAt[n.start + k] = chars[k];
+                    }
+                }
+                std::string fromSpan;
+                for (size_t p = start; p < start + len && p < shownAt.size(); ++p) {
+                    fromSpan += shownAt[p];
+                }
+                e.enc = McBopomofoSlothE::CorrEncoderTop(*result, engine->vocabulary(), start, len, fromSpan, to);
+            }
+        }
+        if (_corrTrace != nullptr && _corrTraceReadings == e.snap.readings) {
+            size_t lo = std::min(start, old.start);
+            size_t hi = std::max(start + len, old.start + old.len);
+            for (const auto &entry : _corrTrace->entries) {
+                if (entry.start < hi && entry.start + entry.len > lo) {
+                    e.dec.push_back(entry);
+                }
+            }
+            e.decPass = _corrTrace->pass;
+        }
+    }
+    ++_corrPicks;
+    [self _corrEmit:e];
+    // its pick_result: when the pass the pick queued has been applied, or has settled some other way
+    _corrPendingPick = e.id;
+    _corrPendingGeneration = _slothGeneration;
+    _corrPendingShown = std::make_shared<McBopomofoSlothE::CorrSnapshot>([self _corrSnapshot:YES]);
+    if ([self _activeSlothEEngine] == nullptr || _grid->length() == 0) {
+        [self _corrResolvePending:@"none" usingPickShown:YES];  // no model pass follows: the buffer is what it is
+    }
+}
+
+// usingPickShown: the grid changed after the pick (the walk on screen is not the grid's any more), so the
+// buffer right after the pick is what is reported.
+- (void)_corrResolvePending:(NSString *)outcome usingPickShown:(BOOL)usingPickShown
+{
+    uint64_t of = _corrPendingPick;
+    if (of == 0) {
+        return;
+    }
+    _corrPendingPick = 0;
+    std::shared_ptr<McBopomofoSlothE::CorrSnapshot> provisional = std::move(_corrPendingShown);
+    _corrPendingShown.reset();
+    if (![self _corrOn]) {
+        return;
+    }
+    McBopomofoSlothE::CorrSnapshot snap = (usingPickShown && provisional != nullptr) ? *provisional : [self _corrSnapshot:YES];
+    McBopomofoSlothE::CorrEvent e = [self _corrEvent:"pick_result" snapshot:std::move(snap)];
+    e.of = of;
+    e.outcome = outcome.UTF8String;
+    [self _corrEmit:e];
+}
+
+// Backspace / Delete is about to remove the reading at `position`.
+- (void)_corrNoteDeleteKey:(NSString *)key position:(size_t)position
+{
+    if (![self _corrOn]) {
+        return;
+    }
+    McBopomofoSlothE::CorrSnapshot snap = [self _corrSnapshot:NO];
+    const McBopomofoSlothE::CorrNode *node = CorrNodeAt(snap, position);
+    if (node == nullptr || node->src == "literal" || position >= snap.readings.size()) {
+        return;
+    }
+    if (_corrBuf == 0) {
+        _corrBuf = [_slothERuntime.correctionLog nextBufferID];
+    }
+    snap.buf = _corrBuf;
+    node = CorrNodeAt(snap, position);
+    McBopomofoSlothE::CorrNode removed = *node;
+    McBopomofoSlothE::CorrEvent e = [self _corrEvent:"delete" snapshot:std::move(snap)];
+    e.key = key.UTF8String;
+    e.cursor = _grid->cursor();
+    e.removedReadings = {e.snap.readings[position]};
+    std::vector<std::string> chars = McBopomofoSlothE::Utf8Chars(removed.text);
+    e.removedText = (chars.size() == removed.len && position - removed.start < chars.size()) ? chars[position - removed.start] : removed.text;
+    e.removedSrc = removed.src;
+    ++_corrDeletes;
+    [self _corrEmit:e];
+}
+
+- (void)_corrPushTailText:(const std::string &)text src:(const char *)src buf:(uint64_t)buf
+{
+    if (![self _corrOn]) {
+        return;
+    }
+    for (const std::string &ch : McBopomofoSlothE::Utf8Chars(text)) {
+        McBopomofoSlothE::CorrTailChar c;
+        c.text = ch;
+        c.src = src;
+        c.buf = buf;
+        _corrTail.push_back(std::move(c));
+    }
+    if (_corrTail.size() > McBopomofoSlothE::kCorrTailMax) {
+        _corrTail.erase(_corrTail.begin(), _corrTail.end() - static_cast<ptrdiff_t>(McBopomofoSlothE::kCorrTailMax));
+    }
+}
+
+// The controller inserted `text` into the client.
+- (void)_corrNoteCommittedText:(const std::string &)text
+{
+    std::shared_ptr<McBopomofoSlothE::CorrSnapshot> cleared = std::move(_corrCleared);
+    _corrCleared.reset();
+    if (![self _corrOn]) {
+        return;
+    }
+    double now = _slothEClock();
+    // The text is that buffer's: what the buffer showed, possibly with the unfinished syllable after it (Return with a
+    // reading in progress). A commit of anything else (a Caps Lock character, a Control+Return reading) is not.
+    BOOL ofBuffer = cleared != nullptr && !cleared->shown.empty() && text.find(cleared->shown) != std::string::npos;
+    if (ofBuffer) {
+        if (_corrClearedPicks + _corrClearedDeletes > 0) {
+            McBopomofoSlothE::CorrEvent e = [self _corrEvent:"commit" snapshot:*cleared];
+            e.text = text;
+            e.picks = _corrClearedPicks;
+            e.deletes = _corrClearedDeletes;
+            [self _corrEmit:e];
+        }
+        if (_corrRetype.active) {
+            if (now - _corrRetype.lastAt <= McBopomofoSlothE::kRetypeWindowSeconds) {
+                McBopomofoSlothE::CorrEvent e = [self _corrEvent:"retype_after_commit" snapshot:*cleared];
+                e.text = text;
+                e.deleted = _corrRetype.deleted;
+                for (const auto &c : _corrRetype.tail) {
+                    e.tail += c.text;
+                    e.tailSrc.push_back(c.src);
+                }
+                e.prevBuf = _corrRetype.prevBuf;
+                e.prevText = _corrRetype.prevText;
+                e.afterCommitMs = _corrRetype.afterCommitMs;
+                e.retypeMs = (now - _corrRetype.lastAt) * 1000.0;
+                [self _corrEmit:e];
+            }
+            _corrRetype = McBopomofoSlothE::CorrRetypeState();
+        }
+    }
+    // what the user can now Backspace into, and who chose it
+    if (ofBuffer && text.compare(0, cleared->shown.size(), cleared->shown) == 0) {
+        for (const auto &c : McBopomofoSlothE::CorrCharSources(cleared->nodes)) {
+            McBopomofoSlothE::CorrTailChar tail;
+            tail.text = c.first;
+            tail.src = c.second;
+            tail.buf = cleared->buf;
+            _corrTail.push_back(std::move(tail));
+        }
+        [self _corrPushTailText:text.substr(cleared->shown.size()) src:"literal" buf:0];  // an unfinished syllable
+        if (_corrTail.size() > McBopomofoSlothE::kCorrTailMax) {
+            _corrTail.erase(_corrTail.begin(), _corrTail.end() - static_cast<ptrdiff_t>(McBopomofoSlothE::kCorrTailMax));
+        }
+    } else {
+        [self _corrPushTailText:text src:"literal" buf:0];
+    }
+    _corrHasCommit = YES;
+    _corrLastCommitAt = now;
+    _corrLastCommitText = text;
+}
+
+// The carried context was reset (activate, deactivate, moved, idle, a navigation key ...): the tail the log
+// remembers goes with it. A Backspace that dropped the context because it had gaps ("unverified_backspace") is
+// itself the retype's first key, so the retype survives it.
+- (void)_corrCarriedContextReset:(NSString *)reason
+{
+    _corrTail.clear();
+    if (![reason isEqualToString:@"unverified_backspace"]) {
+        if (_corrRetype.active) {
+            _corrRetype = McBopomofoSlothE::CorrRetypeState();
+        }
+        _corrHasCommit = NO;
+    }
+    if ([reason isEqualToString:@"activate"]) {
+        [_slothERuntime.correctionLog refreshEnabled];
+    }
+}
+
+// Backspace with an empty buffer: the client deletes a char the input method committed. Within 60 s of a commit
+// that starts (or goes on with) a retype; the char is the last one of the tail, approximately: the input method
+// cannot see the document.
+- (void)_corrNoteBackspaceInEmptyBuffer
+{
+    if (![self _corrOn]) {
+        return;
+    }
+    double now = _slothEClock();
+    if (!_corrHasCommit || now - _corrLastCommitAt > McBopomofoSlothE::kRetypeWindowSeconds) {
+        _corrRetype = McBopomofoSlothE::CorrRetypeState();
+        return;
+    }
+    McBopomofoSlothE::CorrTailChar item;
+    if (!_corrTail.empty()) {
+        item = _corrTail.back();
+        _corrTail.pop_back();
+    } else {
+        item.text = "?";
+        item.src = "unknown";
+    }
+    if (!_corrRetype.active) {
+        _corrRetype = McBopomofoSlothE::CorrRetypeState();
+        _corrRetype.active = true;
+        _corrRetype.afterCommitMs = (now - _corrLastCommitAt) * 1000.0;
+        _corrRetype.prevText = _corrLastCommitText;
+    }
+    if (_corrRetype.prevBuf == 0) {
+        _corrRetype.prevBuf = item.buf;
+    }
+    ++_corrRetype.deleted;
+    _corrRetype.tail.insert(_corrRetype.tail.begin(), std::move(item));
+    _corrRetype.lastAt = now;
 }
 
 #pragma mark - SlothE English mode (v3.2c)
@@ -4068,6 +4694,9 @@ static NSUInteger SlothECandidatePageSize(void)
     [_slothERuntime noteInWalkMilliseconds:ms];
     NSString *kind = (needDecoder && !result.decoderDone) ? @"partial" : (waitedMs > 0.05 && wait ? @"waited" : @"ready");
     [_slothERuntime noteSettle:kind milliseconds:waitedMs];
+    if (_corrPendingPick != 0 && _corrPendingGeneration == _slothGeneration) {  // v3.4q: the pick's pass, taken by a key
+        [self _corrResolvePending:([kind isEqualToString:@"partial"] ? @"settled_partial" : @"settled") usingPickShown:NO];
+    }
     return YES;
 }
 
@@ -4173,6 +4802,12 @@ static NSUInteger SlothECandidatePageSize(void)
 
     if (withCorrectionEntry && _inputMode == InputModeBopomofo) {
         [self _slothEAddLegalEntryTo:candidatesArray];
+    }
+    if ([self _corrOn]) {  // v3.4q: what the window shows, in order, for the rank of a pick
+        _corrWindow.clear();
+        for (InputStateCandidate *shown in candidatesArray) {
+            _corrWindow.emplace_back(shown.reading.UTF8String, shown.value.UTF8String);
+        }
     }
     InputStateChoosingCandidate *state = [[InputStateChoosingCandidate alloc] initWithComposingBuffer:inputting.composingBuffer cursorIndex:inputting.cursorIndex candidates:candidatesArray useVerticalMode:useVerticalMode];
     return state;

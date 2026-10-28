@@ -138,10 +138,13 @@ ReadingGrid::WalkResult SlothEGrid::rescoredWalk(
     const ForwardResult& r, const Vocabulary& vocab,
     const VariantTable& variants, const InWalkParams& params,
     InWalkStats* stats, const std::vector<WalkPin>* pins,
-    std::vector<InWalkNode>* detail) {
+    std::vector<InWalkNode>* detail, std::vector<size_t>* appliedPins) {
   InWalkStats local;
   InWalkStats& st = stats != nullptr ? *stats : local;
   st = InWalkStats();
+  if (appliedPins != nullptr) {
+    appliedPins->clear();
+  }
   const size_t n = readings_.size();
   if (detail != nullptr) {
     detail->clear();
@@ -201,7 +204,8 @@ ReadingGrid::WalkResult SlothEGrid::rescoredWalk(
         onFreePath[p.nodeIndex] = true;
       }
     }
-    for (const WalkPin& pin : *pins) {
+    for (size_t pi = 0; pi < pins->size(); ++pi) {
+      const WalkPin& pin = (*pins)[pi];
       for (size_t ni = 0; ni < all.size(); ++ni) {
         const NodeEdges& ne = all[ni];
         if (ne.pinned || ne.start != pin.start || ne.len != pin.len) {
@@ -215,6 +219,9 @@ ReadingGrid::WalkResult SlothEGrid::rescoredWalk(
           if (us[u].value() == pin.value) {
             pinIndex[ni] = static_cast<long>(u);
             ++st.pinsApplied;
+            if (appliedPins != nullptr) {
+              appliedPins->push_back(pi);
+            }
             break;
           }
         }
@@ -496,7 +503,7 @@ std::vector<DecoderRequest> BuildDecoderRequests(
 bool DecideDecoderPin(const DecoderRequest& request,
                       const std::vector<double>& decoderScores,
                       const DecoderParams& params, const VariantTable& variants,
-                      WalkPin* pin) {
+                      WalkPin* pin, DecisionTrace* trace) {
   size_t n = request.values.size();
   if (n < 2 || decoderScores.size() != n) {
     return false;
@@ -520,6 +527,12 @@ bool DecideDecoderPin(const DecoderRequest& request,
   }
   double p = 1.0 / z;
   const std::string& v = request.values[best];
+  if (trace != nullptr) {
+    trace->scored = true;
+    trace->blend = b;
+    trace->best = best;
+    trace->prob = p;
+  }
   if (v == request.shown || v == request.raw || p < params.tau ||
       variants.isVariantPair(v, request.shown)) {
     return false;
@@ -527,6 +540,9 @@ bool DecideDecoderPin(const DecoderRequest& request,
   pin->start = request.start;
   pin->len = request.len;
   pin->value = v;
+  if (trace != nullptr) {
+    trace->pinned = true;
+  }
   return true;
 }
 
