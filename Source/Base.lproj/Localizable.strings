@@ -269,6 +269,7 @@
 "Sentence Check After a Pause" = "Sentence Check After a Pause";
 "List Current Word Last in the Candidate Window" = "List Current Word Last in the Candidate Window";
 "Write Diagnostic Log" = "Write Diagnostic Log";
+"Forget Learned Picks" = "Forget Learned Picks";
 "McBopomofo LM:" = "McBopomofo LM:";
 "Diagnostics:" = "Diagnostics:";
 "The log records timestamps, per-key timings, buffer lengths and counts, the bundle identifier of the app you type in, Chinese/English switches, which correction entry you picked, why the carried context was reset, and model loading and Neural Engine placement results. It never records the text you type." = "The log records timestamps, per-key timings, buffer lengths and counts, the bundle identifier of the app you type in, Chinese/English switches, which correction entry you picked, why the carried context was reset, and model loading and Neural Engine placement results. It never records the text you type.";

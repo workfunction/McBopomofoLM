@@ -43,7 +43,8 @@ std::vector<CorrNode> CorrAttributeNodes(
     const ReadingGrid::WalkResult& shown, const ReadingGrid::WalkResult& stock,
     const std::vector<WalkPin>& appliedPins,
     const std::function<bool(const ReadingGrid::NodePtr&)>& isOverrideSuggestion,
-    const std::string& separator) {
+    const std::string& separator,
+    const std::function<bool(const ReadingGrid::NodePtr&)>& isLearned) {
   std::set<std::tuple<size_t, size_t, std::string>> stockNodes;
   size_t pos = 0;
   for (const auto& node : stock.nodes) {
@@ -61,7 +62,13 @@ std::vector<CorrNode> CorrAttributeNodes(
     cn.reading = node->reading();
     pos += cn.len;
     if (node->isOverridden()) {
-      cn.src = isOverrideSuggestion && isOverrideSuggestion(node) ? "override" : "user";
+      if (isOverrideSuggestion && isOverrideSuggestion(node)) {
+        cn.src = "override";
+      } else if (isLearned && isLearned(node)) {
+        cn.src = "learned";  // v3.4r
+      } else {
+        cn.src = "user";
+      }
     } else if (IsLiteralReading(cn.reading, separator)) {
       cn.src = "literal";
     } else {

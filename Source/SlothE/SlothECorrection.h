@@ -56,12 +56,14 @@ struct CorrNode {
 //   appliedPins: the decoder / pause pins that walk applied (sticky = pause)
 //   isOverrideSuggestion: true for a node the user-override model fixed
 //   separator: the grid's reading separator ("-")
+//   isLearned (v3.4r, may be empty): true for a node the remembered picks fixed ("learned")
 std::vector<CorrNode> CorrAttributeNodes(
     const Formosa::Gramambular2::ReadingGrid::WalkResult& shown,
     const Formosa::Gramambular2::ReadingGrid::WalkResult& stock,
     const std::vector<WalkPin>& appliedPins,
     const std::function<bool(const Formosa::Gramambular2::ReadingGrid::NodePtr&)>& isOverrideSuggestion,
-    const std::string& separator);
+    const std::string& separator,
+    const std::function<bool(const Formosa::Gramambular2::ReadingGrid::NodePtr&)>& isLearned = {});
 
 // The chars of the nodes' text, each with the src of its node (a node whose text is not one char per
 // reading position gives each of its chars the node's src).

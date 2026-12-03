@@ -18,7 +18,11 @@ final class SlothEV32ParityTests: XCTestCase {
     // v3.4: the fourth key is the whole-buffer decoder gate (hidden switch, SlothERuntime.mm): off = the v3.1.2
     // per-key gate (candidate span only, lambda 2). The golden is v3.1.2's, so it is compared with that gate;
     // only the 再 twins in data.txt (v3.4a) may differ (reports/v34-app.md).
-    static let v32Keys = ["SlothEPauseGateEnabled", "SlothETypoEntryEnabled", "SlothEShiftToggleEnabled", "SlothEDecoderFullBuffer"]
+    // v3.4r: the fifth is the remembered picks (default on); off here, so prefs-OFF stays v3.1.2.
+    static let v32Keys = [
+        "SlothEPauseGateEnabled", "SlothETypoEntryEnabled", "SlothEShiftToggleEnabled", "SlothEDecoderFullBuffer",
+        "SlothELearnedPicksEnabled",
+    ]
     var saved: [String: Any] = [:]
     var savedDefaults: [String: Any?] = [:]
 

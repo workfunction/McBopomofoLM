@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 
 #import "SlothECorrectionLog.h"
+#import "SlothELearnedPicks.h"
 
 #ifdef __cplusplus
 #include "SlothEDecoder.h"
@@ -59,6 +60,11 @@ FOUNDATION_EXPORT NSNotificationName const SlothEDiagnosticLogPreferenceDidChang
 /// runtime has no log path.
 @property (readonly, nonatomic) SlothECorrectionLog *correctionLog;
 + (NSString *)correctionLogPathForBundleIdentifier:(nullable NSString *)bundleID;
+/// v3.4r: remembered candidate picks (learned-picks.json, hidden switch SlothELearnedPicksEnabled, default YES).
+/// Next to the latency log's folder in tests; the application's follows its bundle id like the correction log.
+/// No path (nothing learned, proposed or written) when the runtime has no log path.
+@property (readonly, nonatomic) SlothELearnedPicks *learnedPicks;
++ (NSString *)learnedPicksPathForBundleIdentifier:(nullable NSString *)bundleID;
 /// v3.3b: YES while lines are written (needs a log path). Runtimes made with `initWithResourcePath:`
 /// start ON when they have a path (tests); the application's starts as the preference says. Turning it
 /// ON opens the log (creates the directory and file, header and build marker) at once; turning it OFF

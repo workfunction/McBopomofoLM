@@ -269,6 +269,7 @@
 "Sentence Check After a Pause" = "停頓時整句複查";
 "List Current Word Last in the Candidate Window" = "選字窗把目前的字排最後";
 "Write Diagnostic Log" = "寫入診斷記錄";
+"Forget Learned Picks" = "清除記住的選字";
 "McBopomofo LM:" = "小麥注音 LM：";
 "Diagnostics:" = "診斷：";
 "The log records timestamps, per-key timings, buffer lengths and counts, the bundle identifier of the app you type in, Chinese/English switches, which correction entry you picked, why the carried context was reset, and model loading and Neural Engine placement results. It never records the text you type." = "記錄包含：時間、每個按鍵的耗時、組字區長度與各項計數、你正在輸入的 App 的 bundle ID、中英文切換、你選了選字窗的第幾個修正項、前文被清掉的原因，以及模型載入與 Neural Engine 配置的結果。絕不記錄你輸入的文字。";

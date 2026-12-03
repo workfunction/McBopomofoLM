@@ -89,7 +89,7 @@ ditto McBopomofoLM.app ~/Library/Input\ Methods/McBopomofoLM.app
 
 ## 隱私
 
-完全離線、不連網；你打的字不會寫入任何檔案（除非你用隱藏設定打開改字記錄，見 [DEVELOPMENT.md](DEVELOPMENT.md#改字記錄隱藏設定)）。「寫入診斷記錄」預設關閉，打開時只記錄耗時和計數，記錄內容見 [DEVELOPMENT.md](DEVELOPMENT.md#診斷記錄)。
+完全離線、不連網；你打的字不會寫入任何檔案（除非你用隱藏設定打開改字記錄，見 [DEVELOPMENT.md](DEVELOPMENT.md#改字記錄隱藏設定)）。「記住的選字」只把你在選字窗改過的詞（讀音和選的詞，不含句子）存在本機的 `learned-picks.json`，不會傳到任何地方，可以從輸入選單清除（見 [DEVELOPMENT.md](DEVELOPMENT.md#記住的選字)）。「寫入診斷記錄」預設關閉，打開時只記錄耗時和計數，記錄內容見 [DEVELOPMENT.md](DEVELOPMENT.md#診斷記錄)。
 
 ## 授權
 

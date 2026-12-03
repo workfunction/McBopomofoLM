@@ -232,6 +232,10 @@ class McBopomofoInputMethodController: IMKInputController {
                 withTitle: NSLocalizedString("Write Diagnostic Log", comment: ""),
                 action: #selector(toggleSlothEDiagnosticLog(_:)), keyEquivalent: "")
             diagnosticLogItem.state = Preferences.slothEDiagnosticLogEnabled.state
+            // v3.4r: a top-level item like the switches above (a submenu's actions are not relayed, v3.3j)
+            menu.addItem(
+                withTitle: NSLocalizedString("Forget Learned Picks", comment: ""),
+                action: #selector(forgetLearnedPicks(_:)), keyEquivalent: "")
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -528,6 +532,11 @@ class McBopomofoInputMethodController: IMKInputController {
 
     @objc func toggleSlothEDiagnosticLog(_ sender: Any?) {
         _ = Preferences.toggleSlothEDiagnosticLogEnabled()
+    }
+
+    /// v3.4r: forgets every remembered pick (the file and the in-memory state), whether the switch is on or off.
+    @objc func forgetLearnedPicks(_ sender: Any?) {
+        SlothERuntime.shared.learnedPicks.forgetAll()
     }
 
     @objc func toggleSlothEDemoteShownCandidate(_ sender: Any?) {

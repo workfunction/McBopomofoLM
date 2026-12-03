@@ -75,8 +75,8 @@ final class V33MenuTests: V33OptionsTestCase {
         XCTAssertEqual(top[first + 1], title("Tap Shift to Switch Chinese/English"))
         XCTAssertEqual(top[first + 2], title("Offer Syllable Corrections in the Candidate Window"))
 
-        // Then: a separator, the disabled "Advanced" header, the four switches, a separator and the
-        // "User Phrases" header (the same shape as that header).
+        // Then: a separator, the disabled "Advanced" header, the four switches, the v3.4r command "Forget
+        // Learned Picks", a separator and the "User Phrases" header (the same shape as that header).
         XCTAssertEqual(top.filter { $0 == title("Advanced") }.count, 1)
         let headerIndex = try XCTUnwrap(top.firstIndex(of: title("Advanced")))
         XCTAssertGreaterThan(headerIndex, first + 2)
@@ -86,11 +86,13 @@ final class V33MenuTests: V33OptionsTestCase {
             title("List Current Word Last in the Candidate Window"), title("Write Diagnostic Log"),
         ]
         XCTAssertEqual(Array(top[(headerIndex + 1)...(headerIndex + 4)]), fourTitles)
-        XCTAssertTrue(menu.items[headerIndex + 5].isSeparatorItem)
-        XCTAssertEqual(top[headerIndex + 6], title("User Phrases"))
+        XCTAssertEqual(top[headerIndex + 5], title("Forget Learned Picks"))
+        XCTAssertEqual(menu.items[headerIndex + 5].action, #selector(McBopomofoInputMethodController.forgetLearnedPicks(_:)))
+        XCTAssertTrue(menu.items[headerIndex + 6].isSeparatorItem)
+        XCTAssertEqual(top[headerIndex + 7], title("User Phrases"))
 
         let header = menu.items[headerIndex]
-        let userPhrases = menu.items[headerIndex + 6]
+        let userPhrases = menu.items[headerIndex + 7]
         for item in [header, userPhrases] {
             XCTAssertNil(item.action, item.title)
             XCTAssertNil(item.target, item.title)

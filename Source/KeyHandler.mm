@@ -39,9 +39,11 @@
 #import <chrono>
 #import <condition_variable>
 #import <mutex>
+#import <map>
 #import <memory>
 #import <numeric>
 #import <optional>
+#import <set>
 #import <sstream>
 #import <string>
 #import <unordered_map>
@@ -101,6 +103,71 @@ struct SlothELegalJob {
     McBopomofoSlothE::LegalTypoResult result;
     double readyMs = -1;
 };
+
+// v3.4r: a node on screen that the remembered picks set.
+namespace McBopomofoSlothE {
+struct LearnedSpan {
+    size_t start = 0;
+    size_t len = 0;
+    std::string reading;
+    std::string value;
+    std::weak_ptr<Formosa::Gramambular2::ReadingGrid::Node> node;
+    bool owned = true;  // the store's until she picks on that node (Sol r54): only owned nodes are released
+};
+
+// v3.4r: what a buffer teaches if it is committed: a pick of `value` on `reading`, where the text was in the walk.
+struct LearnedNote {
+    std::string reading;
+    std::string value;
+    size_t charStart = 0;  // in the walk text, in chars
+    size_t charLen = 0;
+};
+}  // namespace McBopomofoSlothE
+
+// v3.4r: the text of a walk at positions [start, start + len); "" when a node there is not one char per reading.
+static std::string LearnedWalkText(const Formosa::Gramambular2::ReadingGrid::WalkResult &walk, size_t start, size_t len)
+{
+    std::vector<std::string> chars(walk.totalReadings);
+    size_t pos = 0;
+    for (const auto &node : walk.nodes) {
+        size_t n = node->spanningLength();
+        std::vector<std::string> cs = McBopomofoSlothE::Utf8Chars(node->value());
+        for (size_t k = 0; cs.size() == n && k < n && pos + k < chars.size(); ++k) {
+            chars[pos + k] = cs[k];
+        }
+        pos += n;
+    }
+    std::string out;
+    for (size_t i = start; i < start + len; ++i) {
+        if (i >= chars.size() || chars[i].empty()) {
+            return std::string();
+        }
+        out += chars[i];
+    }
+    return out;
+}
+
+// v3.4r: where each reading position starts in the walk text, in chars (npos inside a node whose text is not one char
+// per reading).
+static std::vector<size_t> LearnedCharStarts(const Formosa::Gramambular2::ReadingGrid::WalkResult &walk)
+{
+    std::vector<size_t> starts(walk.totalReadings + 1, std::string::npos);
+    size_t pos = 0;
+    size_t c = 0;
+    for (const auto &node : walk.nodes) {
+        size_t n = node->spanningLength();
+        size_t chars = McBopomofoSlothE::Utf8Length(node->value());
+        for (size_t k = 0; k < (chars == n ? n : 1) && pos + k < starts.size(); ++k) {
+            starts[pos + k] = c + k;
+        }
+        pos += n;
+        c += chars;
+    }
+    if (pos < starts.size()) {
+        starts[pos] = c;
+    }
+    return starts;
+}
 
 @implementation KeyHandler {
     std::shared_ptr<Formosa::Gramambular2::LanguageModel> _emptySharedPtr;
@@ -182,10 +249,19 @@ struct SlothELegalJob {
     size_t _corrDeletes;
     std::vector<McBopomofoSlothE::WalkPin> _corrShownPins;  // the pins the walk on screen applied
     std::vector<std::weak_ptr<Formosa::Gramambular2::ReadingGrid::Node>> _corrOverrideNodes;  // fixed by the user-override model
+    // v3.4r remembered picks (SlothELearnedPicks), this buffer only; reported at commit (Sol r53)
+    std::vector<McBopomofoSlothE::LearnedSpan> _learnedApplied;  // nodes the store set (where, reading, value)
+    std::vector<McBopomofoSlothE::LearnedSpan> _learnedPending;  // her candidate-window picks (node, reading, value)
+    // Sol r54: taken at the commit point (clear(), or before a commit that comes first), checked by span against the
+    // text the controller commits; dropped at the next key
+    std::vector<McBopomofoSlothE::LearnedNote> _learnedCommitNotes;
+    std::vector<std::string> _learnedCommitChars;  // the walk text they refer to, as chars
+    BOOL _learnedCaptured;                         // this buffer's notes were taken already
     std::shared_ptr<const McBopomofoSlothE::DecoderTrace> _corrTrace;  // the decoder requests of the last applied pass ...
     std::vector<std::string> _corrTraceReadings;                        // ... for these readings
     NSString *_corrPickWindow;                // the selection being applied (nil = candidate window)
     BOOL _corrSuppressPick;                   // a pick applied through fixNode that its caller logs itself
+    BOOL _learnedSkipPick;                    // v3.4r: a fixNode that is not a candidate-window pick (Tab, typo window)
     std::vector<std::pair<std::string, std::string>> _corrWindow;  // (reading, value) of the window on screen, in order
     uint64_t _corrPendingPick;                // the pick whose pick_result is due (0 = none)
     uint64_t _corrPendingGeneration;
@@ -266,6 +342,7 @@ struct SlothELegalJob {
 {
     self = [super init];
     if (self) {
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(_learnedReleaseOverrides:) name:SlothELearnedPicksDidReleaseNotification object:nil];  // v3.4r
         _bpmfReadingBuffer = new Formosa::Mandarin::BopomofoReadingBuffer(Formosa::Mandarin::BopomofoKeyboardLayout::StandardLayout());
 
         // create the lattice builder
@@ -347,9 +424,11 @@ struct SlothELegalJob {
     [self _slothEDropStickyPinsForPickAt:actualCursor reading:reading];
 
     [self _walk];
+    [self _learnedDisownNodeAt:actualCursor];  // v3.4r: before the correction log sees the node (Sol r55: it is hers)
     if (corr) {
         [self _corrNotePickBefore:corrBefore reading:reading value:value actualCursor:actualCursor];
     }
+    [self _learnedNotePickWithValue:value previousWalk:prevWalk actualCursor:actualCursor];
 
     // Update the user override model if warranted.
     size_t accumulatedCursor = 0;
@@ -476,10 +555,14 @@ struct SlothELegalJob {
     // so slothENoteCommittedText can carry its (reading, char) pairs.
     _slothClearedChars = McBopomofoSlothE::CommittedChars(_latestWalk, _grid->readingSeparator());
     _slothClearedText = McBopomofoSlothE::WalkText(_latestWalk);
+    [self _learnedCaptureCommitNotes];  // v3.4r: reported only if this buffer is committed
     [self _corrBufferCleared];  // v3.4q: before the grid goes
     [self _slothECancelTypoJob:YES];  // v3.1b.1: a cleared grid (commit, field switch) ends its scores
     _bpmfReadingBuffer->clear();
     _grid->clear();
+    _learnedApplied.clear();
+    _learnedPending.clear();
+    _learnedCaptured = NO;
     _latestWalk = Formosa::Gramambular2::ReadingGrid::WalkResult {};
     ++_slothGeneration;
     [self _slothEResetPauseGate];
@@ -546,6 +629,8 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
     [runtime beginKeystroke];
     auto start = std::chrono::steady_clock::now();
     _slothKeyStart = start;
+    _learnedCommitNotes.clear();  // v3.4r: notes of a buffer cleared without a commit (Esc) end with that key
+    _learnedCommitChars.clear();
     [self _slothEPauseKeyArrived];
     InputState *state = inState;
     // McBopomofoLM: in the plain composing state, bring the in-walk result for
@@ -857,6 +942,9 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
                 }
                 [self _walk];
             }
+            if ([self _learnedApply]) {  // v3.4r: remembered picks, after the user-override model
+                [self _walk];
+            }
         }
 
         // then update the text
@@ -915,6 +1003,7 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
             if (input.isShiftHold || !Preferences.chooseCandidateUsingSpace) {
                 if (_grid->cursor() >= _grid->length()) {
                     NSString *composingBuffer = ((InputStateNotEmpty *)state).composingBuffer;
+                    [self _learnedCaptureCommitNotes];  // v3.4r (Sol r54): committed before clear() runs
                     if (composingBuffer.length) {
                         InputStateCommitting *committing = [[InputStateCommitting alloc] initWithPoppedText:composingBuffer];
                         stateCallback(committing);
@@ -1207,7 +1296,9 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
     InputStateCandidate *candidate = candidates[currentIndex];
     size_t originalCursorIndex = _grid->cursor();
     _corrPickWindow = @"tab";  // v3.4q
+    _learnedSkipPick = YES;    // v3.4r: Tab steps through candidates; only window picks are remembered
     [self fixNodeWithReading:candidate.reading value:candidate.value originalCursorIndex:originalCursorIndex useMoveCursorAfterSelectionSetting:NO];
+    _learnedSkipPick = NO;
     _corrPickWindow = nil;
     InputStateInputting *inputting = (InputStateInputting *)[self buildInputtingState];
     stateCallback(inputting);
@@ -3105,7 +3196,9 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
     if (static_cast<size_t>(self.actualCandidateCursorIndex) == node) {
         // as a user pick of that char (override + user override model)
         _corrSuppressPick = corr;  // logged below as a typo-window pick
+        _learnedSkipPick = YES;    // v3.4r: a reading correction, not a word pick
         [self fixNodeWithReading:reading value:value originalCursorIndex:_grid->cursor() useMoveCursorAfterSelectionSetting:NO];
+        _learnedSkipPick = NO;
         _corrSuppressPick = NO;
     } else {
         Formosa::Gramambular2::ReadingGrid::Candidate candidate(reading.UTF8String, value.UTF8String);
@@ -3154,6 +3247,7 @@ static const NSInteger kSlothESelectionMaxLocation = 1 << 30;  // larger = bogus
 {
     std::string t = text.UTF8String != nullptr ? text.UTF8String : "";
     [self _corrNoteCommittedText:t];  // v3.4q
+    [self _learnedReportNotesCommittedAs:t];  // v3.4r
     std::vector<McBopomofoSlothE::CarriedChar> chars = (!t.empty() && t == _slothClearedText) ? _slothClearedChars : McBopomofoSlothE::TextChars(t);
     _slothClearedChars.clear();
     _slothClearedText.clear();
@@ -4060,7 +4154,8 @@ static const McBopomofoSlothE::CorrNode *CorrNodeAt(const McBopomofoSlothE::Corr
     snap.nodes = McBopomofoSlothE::CorrAttributeNodes(
         _latestWalk, stock, _corrShownPins,
         [self](const Formosa::Gramambular2::ReadingGrid::NodePtr &node) { return [self _corrIsOverrideSuggestion:node] == YES; },
-        _grid->readingSeparator());
+        _grid->readingSeparator(),
+        [self](const Formosa::Gramambular2::ReadingGrid::NodePtr &node) { return [self _learnedIsLearnedNode:node] == YES; });
     for (const auto &n : snap.nodes) {
         snap.shown += n.text;
     }
@@ -4991,6 +5086,242 @@ static const McBopomofoSlothE::CorrNode *CorrNodeAt(const McBopomofoSlothE::Corr
     InputStateInputting *updatedState = [[InputStateInputting alloc] initWithComposingBuffer:state.composingBuffer cursorIndex:state.cursorIndex];
     updatedState.tooltip = NSLocalizedString(@"Cannot add new phrases when Bopomofo annotation is on", @"");
     return updatedState;
+}
+
+#pragma mark - v3.4r remembered picks (SlothELearnedPicks)
+
+// After a reading is inserted (and the user-override model had its turn): every node of the walk on screen that
+// nobody fixed yet and whose reading span has a learned value gets it as an override, like a user-override
+// suggestion: the in-walk keeps it and the decoder gate makes no request for it. A pick later replaces it.
+- (BOOL)_learnedApply
+{
+    SlothELearnedPicks *picks = _slothERuntime.learnedPicks;
+    if (picks == nil || !picks.enabled || _inputMode == InputModePlainBopomofo) {
+        return NO;
+    }
+    BOOL changed = NO;
+    std::vector<Formosa::Gramambular2::ReadingGrid::NodePtr> nodes = _latestWalk.nodes;
+    size_t pos = 0;
+    for (const auto &node : nodes) {
+        size_t start = pos;
+        size_t len = node->spanningLength();
+        pos += len;
+        const std::string &reading = node->reading();
+        if (node->isOverridden() || reading.empty() || reading[0] == '_') {
+            continue;  // her pick or the override model's, or a literal / punctuation
+        }
+        NSString *value = [picks proposalForReading:@(reading.c_str())];
+        if (value == nil || McBopomofoSlothE::Utf8Length(value.UTF8String) != len) {
+            continue;
+        }
+        Formosa::Gramambular2::ReadingGrid::Candidate candidate(reading, value.UTF8String);
+        if (!_grid->overrideCandidate(start, candidate, Formosa::Gramambular2::ReadingGrid::Node::OverrideType::kOverrideValueWithScoreFromTopUnigram)) {
+            continue;
+        }
+        auto pinned = _grid->findInSpan(start, [&reading](const Formosa::Gramambular2::ReadingGrid::NodePtr &n) {
+            return n->isOverridden() && n->reading() == reading;
+        });
+        if (pinned.has_value()) {
+            _learnedApplied.push_back(McBopomofoSlothE::LearnedSpan {start, len, reading, std::string(value.UTF8String), *pinned});
+        }
+        [picks noteAppliedReading:@(reading.c_str()) value:value];
+        changed = YES;
+    }
+    return changed;
+}
+
+- (BOOL)_learnedIsLearnedNode:(const Formosa::Gramambular2::ReadingGrid::NodePtr &)node
+{
+    for (const auto &a : _learnedApplied) {
+        if (a.owned && a.node.lock() == node && node->isOverridden() && node->value() == a.value) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// Any fixNode (window pick, Tab, typo window) on a node the store set makes it hers, even with the same word: a
+// release leaves it alone (Sol r54). The entry stays, so a node that ends with other text still counts against the key.
+- (void)_learnedDisownNodeAt:(size_t)actualCursor
+{
+    size_t end = 0;
+    auto it = _latestWalk.findNodeAt(actualCursor, &end);
+    if (it == _latestWalk.nodes.cend()) {
+        return;
+    }
+    for (auto &a : _learnedApplied) {
+        if (a.node.lock() == *it) {
+            a.owned = false;
+        }
+    }
+}
+
+// A candidate-window pick, just applied: kept for this buffer only; it is reported if the buffer is committed with
+// the picked word still on that node (Sol r53: an erased or cancelled buffer teaches nothing).
+- (void)_learnedNotePickWithValue:(NSString *)value previousWalk:(const Formosa::Gramambular2::ReadingGrid::WalkResult &)previousWalk actualCursor:(size_t)actualCursor
+{
+    SlothELearnedPicks *picks = _slothERuntime.learnedPicks;
+    if (picks == nil || !picks.enabled || _learnedSkipPick || _inputMode == InputModePlainBopomofo) {
+        return;
+    }
+    size_t end = 0;
+    auto it = _latestWalk.findNodeAt(actualCursor, &end);
+    if (it == _latestWalk.nodes.cend() || (*it)->value() != value.UTF8String) {
+        return;
+    }
+    size_t len = (*it)->spanningLength();
+    std::string before = LearnedWalkText(previousWalk, end - len, len);
+    if (!before.empty() && before != value.UTF8String) {
+        _learnedPending.push_back(McBopomofoSlothE::LearnedSpan {end - len, len, (*it)->reading(), std::string(value.UTF8String), *it});
+    }
+}
+
+// What the buffer on screen teaches if it is committed now, with where each text is in the walk:
+//  - each pick whose node is still on screen with the picked word (once per node);
+//  - each node the store set that ended with other text (a pick, Tab, a retype: Sol r53), as a pick of that text on
+//    its key, unless a pick of hers on the same span is already reported.
+- (std::vector<McBopomofoSlothE::LearnedNote>)_learnedNotesForBuffer
+{
+    std::vector<McBopomofoSlothE::LearnedNote> notes;
+    if (_learnedPending.empty() && _learnedApplied.empty()) {
+        return notes;
+    }
+    std::map<const Formosa::Gramambular2::ReadingGrid::Node *, size_t> startOf;
+    size_t pos = 0;
+    for (const auto &node : _latestWalk.nodes) {
+        startOf[node.get()] = pos;
+        pos += node->spanningLength();
+    }
+    std::vector<size_t> charStarts = LearnedCharStarts(_latestWalk);
+    auto charStartOf = [&charStarts](size_t readingPos) {
+        return readingPos < charStarts.size() ? charStarts[readingPos] : std::string::npos;
+    };
+    std::set<std::pair<size_t, size_t>> reported;
+    for (const auto &p : _learnedPending) {
+        auto node = p.node.lock();
+        auto at = node != nullptr ? startOf.find(node.get()) : startOf.end();
+        // one note per node: picks 回覆, 回復, 回覆 on one node teach 回覆 once
+        if (at != startOf.end() && node->isOverridden() && node->value() == p.value && charStartOf(at->second) != std::string::npos && reported.insert({at->second, node->spanningLength()}).second) {
+            notes.push_back(McBopomofoSlothE::LearnedNote {p.reading, p.value, charStartOf(at->second), McBopomofoSlothE::Utf8Length(p.value)});
+        }
+    }
+    for (const auto &a : _learnedApplied) {
+        size_t start = [self _learnedCurrentStartOf:a walkStarts:startOf];
+        if (start == std::string::npos) {
+            continue;
+        }
+        if (reported.count({start, a.len}) != 0) {
+            continue;
+        }
+        std::string text = LearnedWalkText(_latestWalk, start, a.len);
+        if (!text.empty() && text != a.value && charStartOf(start) != std::string::npos) {
+            notes.push_back(McBopomofoSlothE::LearnedNote {a.reading, text, charStartOf(start), a.len});
+            reported.insert({start, a.len});
+        }
+    }
+    return notes;
+}
+
+// Where a node the store set is now (Sol r55: text typed before it shifts it): in the walk; else, still in the grid
+// (a pick inside it took it out of the walk), found by identity; else (deleted and retyped) the place in the readings
+// that holds its reading span, the nearest to where it was. npos: its readings are gone.
+- (size_t)_learnedCurrentStartOf:(const McBopomofoSlothE::LearnedSpan &)a walkStarts:(const std::map<const Formosa::Gramambular2::ReadingGrid::Node *, size_t> &)startOf
+{
+    auto node = a.node.lock();
+    if (node != nullptr) {
+        auto at = startOf.find(node.get());
+        if (at != startOf.end()) {
+            return at->second;
+        }
+        const Formosa::Gramambular2::ReadingGrid::Node *raw = node.get();
+        for (size_t loc = 0; loc < _grid->length(); ++loc) {
+            if (_grid->findInSpan(loc, [raw](const Formosa::Gramambular2::ReadingGrid::NodePtr &n) { return n.get() == raw; }).has_value()) {
+                return loc;  // the first position it overlaps is where it starts
+            }
+        }
+    }
+    const std::vector<std::string> &readings = _grid->readings();
+    size_t best = std::string::npos;
+    for (size_t s = 0; s + a.len <= readings.size(); ++s) {
+        std::string joined;
+        for (size_t i = s; i < s + a.len; ++i) {
+            joined += (i > s ? _grid->readingSeparator() : std::string()) + readings[i];
+        }
+        if (joined == a.reading && (best == std::string::npos || (s > a.start ? s - a.start : a.start - s) < (best > a.start ? best - a.start : a.start - best))) {
+            best = s;
+        }
+    }
+    return best;
+}
+
+// At a commit point, before anything clears the grid (Sol r54): clear() and the commits that come before it
+// (Shift+Space). Once per buffer.
+- (void)_learnedCaptureCommitNotes
+{
+    if (_learnedCaptured) {
+        return;
+    }
+    _learnedCaptured = YES;
+    _learnedCommitNotes = [self _learnedNotesForBuffer];
+    _learnedCommitChars = McBopomofoSlothE::Utf8Chars(McBopomofoSlothE::WalkText(_latestWalk));
+}
+
+// The controller committed `text`. A note counts when its span of the walk text is in the committed text unchanged:
+// in the part both share from the start, or the part they share from the end (so an unfinished syllable committed
+// with the buffer, at the end or at the cursor, does not hide the picks around it). Text that is not the buffer
+// (Ctrl-Enter output, a later key's commit) matches nothing.
+- (void)_learnedReportNotesCommittedAs:(const std::string &)text
+{
+    std::vector<McBopomofoSlothE::LearnedNote> notes;
+    notes.swap(_learnedCommitNotes);
+    std::vector<std::string> shown;
+    shown.swap(_learnedCommitChars);
+    SlothELearnedPicks *picks = _slothERuntime.learnedPicks;
+    if (notes.empty() || text.empty() || picks == nil) {
+        return;
+    }
+    std::vector<std::string> committed = McBopomofoSlothE::Utf8Chars(text);
+    size_t head = 0;
+    while (head < shown.size() && head < committed.size() && shown[head] == committed[head]) {
+        ++head;
+    }
+    size_t tail = 0;
+    while (tail < shown.size() - head && tail < committed.size() - head && shown[shown.size() - 1 - tail] == committed[committed.size() - 1 - tail]) {
+        ++tail;
+    }
+    for (const auto &n : notes) {
+        if (n.charStart + n.charLen <= head || n.charStart >= shown.size() - tail) {
+            [picks notePickWithReading:@(n.reading.c_str()) value:@(n.value.c_str())];
+        }
+    }
+}
+
+// The switch went off or the store was cleared (Sol r53): the nodes the store set in this buffer and still owns go
+// back to the model's choice, and the walk and the pipeline run again. Nodes she picked (even the same word back) stay.
+- (void)_learnedReleaseOverrides:(NSNotification *)note
+{
+    if (note.object != _slothERuntime.learnedPicks || _learnedApplied.empty()) {
+        return;
+    }
+    // the walk holds the same nodes: its text is taken before they are reset
+    std::string before = McBopomofoSlothE::WalkText(_latestWalk);
+    BOOL changed = NO;
+    for (const auto &a : _learnedApplied) {
+        auto node = a.node.lock();
+        if (a.owned && node != nullptr && node->isOverridden() && node->value() == a.value) {
+            node->reset();
+            changed = YES;
+        }
+    }
+    _learnedApplied.clear();
+    if (!changed || _grid->length() == 0) {
+        return;
+    }
+    [self _walk];  // a new generation: the pipeline runs for the released grid
+    id<KeyHandlerDelegate> delegate = _delegate;
+    if (McBopomofoSlothE::WalkText(_latestWalk) != before && [delegate respondsToSelector:@selector(keyHandlerCanRefreshComposingBuffer:)] && [delegate keyHandlerCanRefreshComposingBuffer:self] && [delegate respondsToSelector:@selector(keyHandler:didRefreshComposingBufferWithState:)]) {
+        [delegate keyHandler:self didRefreshComposingBufferWithState:[self buildInputtingState]];
+    }
 }
 
 @end

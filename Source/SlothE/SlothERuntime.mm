@@ -192,6 +192,7 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
     id _diagnosticLogObserver;
     NSISO8601DateFormatter *_logFormatter; // log queue only
     SlothECorrectionLog *_correctionLog;   // v3.4q: own queue, own switch
+    SlothELearnedPicks *_learnedPicks;     // v3.4r: own queue, own switch
 
     dispatch_queue_t _computeQueue;
     // coalescing job mailbox (any thread, under _jobMutex)
@@ -219,6 +220,7 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
 @synthesize resourcePath = _resourcePath;
 @synthesize logPath = _logPath;
 @synthesize correctionLog = _correctionLog;
+@synthesize learnedPicks = _learnedPicks;
 @synthesize computeQueue = _computeQueue;
 @synthesize debugComputeDelayMilliseconds = _debugComputeDelayMilliseconds;
 @synthesize commitWaitMilliseconds = _commitWaitMilliseconds;
@@ -300,6 +302,7 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
         _useModelStore = YES;  // v3.4p: the application loads its models from the model store
         if (logPath != nil) {
             _correctionLog.path = [SlothERuntime correctionLogPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
+            _learnedPicks.path = [SlothERuntime learnedPicksPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
         }
         _logState.store(logPath != nil && [SlothERuntime diagnosticLogPreference] ? 1 : 0);
         __weak SlothERuntime *weakSelf = self;
@@ -371,6 +374,7 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
         dispatch_queue_set_specific(_logQueue, kLogQueueSpecificKey, (void *)kLogQueueSpecificKey, NULL);
         _computeQueue = dispatch_queue_create("org.openvanilla.McBopomofoLM.slothe.compute", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         _correctionLog = [[SlothECorrectionLog alloc] initWithPath:(logPath != nil ? [logPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"corrections.jsonl"] : nil) defaults:nil];
+        _learnedPicks = [[SlothELearnedPicks alloc] initWithPath:(logPath != nil ? [logPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"learned-picks.json"] : nil) defaults:nil];
         _commitWaitMilliseconds = 30;
         _prewarmIdleSeconds = 1.0;
         _minEncoderANECostPercent = 99.0;
@@ -1602,6 +1606,11 @@ static NSString *const kBundleIdentifierPrefix = @"org.openvanilla.inputmethod."
     return [[appSupport stringByAppendingPathComponent:folder] stringByAppendingPathComponent:@"corrections.jsonl"];
 }
 
++ (NSString *)learnedPicksPathForBundleIdentifier:(NSString *)bundleID
+{
+    return [[self correctionLogPathForBundleIdentifier:bundleID].stringByDeletingLastPathComponent stringByAppendingPathComponent:@"learned-picks.json"];
+}
+
 + (NSString *)modelStoreRoot
 {
     if ([SlothERuntime runningUnderXCTest]) {
@@ -2175,6 +2184,7 @@ static SlothEModelStoreResult *WrapStoreResult(const McBopomofoSlothE::ModelStor
         [self->_logHandle synchronizeAndReturnError:nil];
     });
     [_correctionLog flush];  // v3.4q: its own queue
+    [_learnedPicks flush];   // v3.4r: its own queue
 }
 
 #pragma mark - Log file (log queue)

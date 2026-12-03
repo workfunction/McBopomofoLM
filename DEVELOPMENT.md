@@ -92,9 +92,31 @@ defaults write org.openvanilla.inputmethod.McBopomofoLM SlothECorrectionLogEnabl
 - 不用重新啟動輸入法。關閉會停止寫入並關閉檔案，已寫的內容不會刪除；直接刪掉檔案也沒問題，下次有新事件時會重新建立。
 - 檔案：`~/Library/Application Support/McBopomofoLM/corrections.jsonl`（開發版在 `McBopomofoLM.dev` 資料夾）。JSON Lines、UTF-8，一行一個事件，只有本人可以讀寫（權限 600），打開之後有第一個事件才會建立。
 - 只記你改過的組字區，沒改過的不記：`pick`（在選字窗、修正選字窗、Tab 或聯想詞選字）、`pick_result`（選字後模型那一輪算完，組字區變成什麼，`outcome` 寫明結果）、`delete`（Backspace／Delete 刪掉一個讀音）、`commit`（送出有 `pick` 或 `delete` 的組字區）、`retype_after_commit`（送出後 60 秒內在空的組字區按 Backspace，又在 60 秒內重打並送出；刪掉的字是推測的，因為輸入法看不到文件，所以有 `approx: true`）。
-- 每一筆都有整個組字區的 `readings`（讀音）、`shown`（顯示的字）、帶入的前文 `ctx`，和每個詞是誰選的 `nodes[].src`：`stock`（原版小麥注音斷詞）、`inwalk`（encoder 重新斷詞）、`pin`（decoder）、`pause`（停頓複查）、`override`（小麥注音自己「記住的選字」）、`user`（你在這個組字區選的）、`literal`（小鍵盤、英文模式、標點）。`pick` 另外有選字窗前 5 項、encoder 在該詞位置的前 3 名和 log-prob、decoder 的候選分數和機率。
+- 每一筆都有整個組字區的 `readings`（讀音）、`shown`（顯示的字）、帶入的前文 `ctx`，和每個詞是誰選的 `nodes[].src`：`stock`（原版小麥注音斷詞）、`inwalk`（encoder 重新斷詞）、`pin`（decoder）、`pause`（停頓複查）、`override`（小麥注音原版的「記住的選字」，只在記憶體裡）、`learned`（v3.4r 的記住的選字，見下一節）、`user`（你在這個組字區選的）、`literal`（小鍵盤、英文模式、標點）。`pick` 另外有選字窗前 5 項、encoder 在該詞位置的前 3 名和 log-prob、decoder 的候選分數和機率。
 - 限制：保留 30 天，更舊的在寫入時刪掉（每天最多檢查一次，所以一筆最多留不到 31 天）；檔案超過 20 MB 時刪掉最舊的事件。整理和寫入都在背景執行緒，不會擋住打字。
 - 檔案權限一律是 600（已經存在的檔案也會改成 600），也不會透過符號連結寫入。寫到一半失敗的那一行會是壞的，下一筆事件另起一行；讀取時請跳過解析不了的行。
+
+### 記住的選字
+
+在選字窗把一個詞改成別的字並送出，同一個詞這樣改了兩次以後，小麥注音 LM 會記住，重新開機也還在：
+
+- 記什麼：那個詞的讀音（整個詞，例如 ㄢˋ-ㄐㄧㄢˋ）和你選的詞，以及選的時間。不記前後文，也不記句子。
+- 什麼時候生效：同一個讀音、同一個詞在 30 天內選了兩次。之後打到同樣讀音的詞，就直接顯示你選的詞，AI 的整句檢查不會再改它。在組字區裡再選別的詞，一樣以你的選擇為準。
+- 只算送出的組字區：選了之後刪掉，或按 Esc 取消的，都不算。Enter、Shift+空白鍵、切換 app 或輸入法時送出的都算；連同還沒打完的注音一起送出時，選過的詞照樣算。同一個組字區裡在同一個詞上選了好幾次，送出時只算一次，記的是送出時那個詞的字。
+- 改回來：自動出現的詞，在送出前被你改成別的字（選字、Tab 換字或重打），送出時就算一次反對，它不再自動出現；之後同一個詞連選兩次，就改記那個詞。兩個方向都改過的（例如 在→再、再→在），在你連選兩次同一個之前都不會自動套用。
+- 只從選字窗的選擇學新詞；Tab 換字、修正選字窗不會讓一個詞被記住（Tab 只用在上面的「改回來」）。
+- 30 天：最後一次用到或再選到之後 30 天沒再出現就忘掉。最多記 2000 個詞，滿了先忘最久沒用到的。
+- 檔案：`~/Library/Application Support/McBopomofoLM/learned-picks.json`（開發版在 `McBopomofoLM.dev` 資料夾），JSON，只有本人可以讀寫（權限 600），只在你的電腦上，不會傳到任何地方。讀寫都在背景執行緒，不會擋住打字。
+- 寫檔時機：記下新的選擇後約 1 秒寫入；只更新「最後用到的時間」時，最晚在上次寫檔後 300 秒（5 分鐘）寫入。
+- 清除：輸入選單「進階」底下的「清除記住的選字」，或直接刪掉檔案。用選單清除時，組字區裡由記住的選字自動放上的詞會立刻換回模型的選擇；你在那個詞上自己選過的（就算選回同一個詞）不會換。清除馬上生效，不會讓打字或選單卡住。
+- 關掉（預設開，不用重新啟動）：
+
+```bash
+defaults write org.openvanilla.inputmethod.McBopomofoLM SlothELearnedPicksEnabled -bool false   # 關閉
+defaults delete org.openvanilla.inputmethod.McBopomofoLM SlothELearnedPicksEnabled              # 回到預設（開）
+```
+
+  關掉時不記、不套用，也不寫檔；組字區裡由記住的選字自動放上的詞會立刻換回模型的選擇（你自己選過的不會換）。已經記住的保留在檔案裡，打開後照常使用。
 
 ## 使用細節
 

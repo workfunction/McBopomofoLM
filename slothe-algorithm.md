@@ -38,6 +38,7 @@
   - [不合法讀音的修正選字窗](#不合法讀音的修正選字窗)
   - [合法但打錯的修正項](#合法但打錯的修正項)
 - [「再」雙胞胎詞](#再雙胞胎詞)
+- [記住的選字](#記住的選字)
 - [載入與 Neural Engine](#載入與-neural-engine)
   - [檔案核對](#檔案核對)
   - [模型副本](#模型副本)
@@ -395,6 +396,20 @@ v3.4，在建置詞庫時做，不是執行時（`Source/Data/curation/compilers
 
 ---
 
+## 記住的選字
+
+v3.4r（`Source/SlothE/SlothELearnedPicks.{h,mm}`，接點在 `KeyHandler.mm` 的 `_learned*`）。在 pipeline 之前、跟原版的「記住的選字」（user-override model）同一個位置運作，不經過模型：
+
+1. **學**：選字窗的選擇（`fixNodeWithReading`，Tab 換字和修正選字窗不算）改變了那個詞的字時，先存在這個組字區裡（`_learnedPending`）。在送出的那一刻、網格清掉之前（`clear()`，或比 `clear()` 先送出的 Shift+空白鍵），`_learnedCaptureCommitNotes` 算出這個組字區要記的內容和它們在 walk 文字裡的位置；控制器送出文字後（`slothENoteCommittedText`），逐段比對：那段落在送出文字和 walk 文字開頭相同的部分或結尾相同的部分裡（所以一起送出的未完成注音不影響它前後的詞），而且節點還在 walk 上、還是她選的字，才記下「這個詞的讀音 → 選的詞」，例如 ㄢˋ-ㄐㄧㄢˋ → 按鍵；同一個節點只記一次。刪掉或 Esc 取消的組字區什麼都不記。不記前後文。
+2. **生效**：同一個讀音最近兩次選的是同一個詞，而且兩次相隔不超過 30 天。最近兩次不一樣（例如 在→再、再→在）就不提議，直到再連選兩次同一個詞。
+3. **套用**：每插入一個讀音，原版的 user-override model 先提議；之後 walk 上每個還沒被固定的節點，讀音剛好等於學到的讀音時，用 `overrideCandidate`（分數取該節點最高的 unigram）固定成學到的詞。固定的節點在 in-walk 只有一條邊，`BuildDecoderRequests` 也不產生 request（`!n.userPinned`），所以 decoder 閘門和停頓複查都不會改它；組字區裡再選別的詞時照常以使用者的選擇為準。
+4. **撤銷**：由學到的詞固定的節點（`_learnedApplied`），送出時那段變成別的字（選字、Tab、重打），就把送出的字記成那個讀音的一次選擇（同一段已經記了她的選擇時不重複），最近兩次就不一樣，停止提議。
+5. **期限**：最後一次被用到或再被選到之後 30 天就忘掉；最多 2000 個讀音，滿了先忘最久沒碰到的。
+6. **放開**：開關關掉或「清除記住的選字」時，store 在主執行緒發 `SlothELearnedPicksDidReleaseNotification`；key handler（`_learnedReleaseOverrides:`）把 `_learnedApplied` 裡還屬於 store 的節點 `reset()`（她在那個節點上的任何選擇，包括選回同一個詞，都讓它變成她的：`owned` 清掉，不會被放開），重新 walk（新的 generation，pipeline 照常重跑），並更新組字區。
+7. **執行緒**：檔案的讀取、每次修改和寫檔都在 store 自己的 serial queue；設定路徑時在 queue 上讀檔，讀完之前不提議。`forgetAll` 不等 queue：呼叫的執行緒當場換上空的 snapshot，刪檔和取消待寫交給 queue；在它之前排進 queue 的修改和寫檔都不再發布或寫入，舊資料不會回來。它唯一會等的是一次已經開始的改名：寫檔從「有沒有清除」的檢查到 `rename` 都握著一把鎖，`forgetAll` 記下自己時也要拿這把鎖，所以清除不會在檢查和改名之間返回；那次改名寫出的檔案，由清除排進 queue 的刪除拿掉。查詢讀一份不可變的 snapshot（`shared_ptr<const Map>`，mutex 只保護指標），不碰磁碟。新選擇 1 秒後寫檔，只有「用到」時間變了的，最晚在上次寫檔後 300 秒寫。
+
+改字記錄裡這種節點的 `src` 是 `learned`。檔案、開關和清除方法見 [DEVELOPMENT.md](DEVELOPMENT.md#記住的選字)。
+
 ## 載入與 Neural Engine
 
 兩個模型**只跑在 ANE 上**（compute units = CPU_AND_NE），沒有 CPU 版本（`Source/SlothE/SlothECoreML.h:1`–`:5`）。需要 macOS 15（multifunction 模型）。
@@ -531,6 +546,7 @@ $$
 | Core ML 後端、放置檢查 | `Source/SlothE/SlothECoreML.{h,mm}` | `LoadCoreMLEncoder`、`LoadCoreMLDecoder`、`CheckPlacement`、`PlanANEPercent` |
 | runtime：佇列、載入、lazy、eager、標記、記錄 | `Source/SlothE/SlothERuntime.{h,mm}` | `SlothERuntime`（`submitComputeJob`、`_loadOnLoadQueue`、`_startEagerCompilePass`、`_consumeANECacheClearMarker`、`_prepareModelStore`） |
 | key handler 的接點 | `Source/KeyHandler.mm:2814`–`:4134` | `_slothEUpdateForCurrentGrid`、`_slothESubmitPipelineFromKey`、`_slothESettleWaiting`、`_slothECandidateOrder`、`_slothEStartTypoJob`、`_slothEPauseTimerFired`、`_slothEStartLegalJobAt` |
+| 記住的選字（v3.4r） | `Source/SlothE/SlothELearnedPicks.{h,mm}` | `SlothELearnedPicks`（規則、`learned-picks.json`）；key handler 的接點是 `KeyHandler.mm` 的 `_learnedApply`、`_learnedNotePickWithReading` |
 | 改字記錄（v3.4q，隱藏設定） | `Source/SlothE/SlothECorrection.{h,mm}`、`Source/SlothE/SlothECorrectionLog.{h,mm}` | `CorrAttributeNodes`（每個詞是誰選的）、`CorrEncoderTop`、`CorrEventDictionary`、`SlothECorrectionLog`（寫檔）；key handler 的接點是 `KeyHandler.mm` 的 `_corr*` |
 | 偏好設定 | `Source/Preferences.swift:485`–`:600` | `slothERerankEnabled`、`slothEDecoderEnabled`、`slothEPauseGateEnabled`、`slothETypoEntryEnabled` |
 | 安裝 | `Source/InstallCommand.swift` | `prepareModels` |
@@ -548,6 +564,7 @@ $$
 | 帶前文、修正選字窗（key handler） | `SlothECarriedContextTests`、`SlothETypoWindowTests`（`SlothEKeyHandlerTests.swift`） |
 | 停頓複查、修正項、英文模式 | `SlothEPauseGateTests`、`SlothETypoEntryTests`、`SlothEEnglishModeTests`（`SlothEV32Tests.swift`）、`SlothEV32ParityTests` |
 | v3.4 整句打分和「再」 | `SlothEV34KeyHandlerTests`、`SlothEV34PreferenceTests`（`SlothEV34Tests.swift`）、`SlothEV34EvalTests`（選用） |
+| 記住的選字 | `V34rStoreTests`、`V34rKeyHandlerTests`、`V34rModelTests`（`V34rTests.swift`） |
 | 改字記錄 | `V34qWriterTests`、`V34qKeyHandlerTests`、`V34qModelTests`、`V34qPauseModelTests`（`V34qTests.swift`） |
 | 模型副本 | `SlothEModelStoreTests`、`V34pStoreRootTests`、`V34pInstallTests`、`V34pRuntimeStoreTests`、`V34pModelTests`、`V34pCacheHitTests`（預設跳過） |
 | 安裝、標記、eager pass | `V34nInstallCommandTests`、`V34nMarkerTests`、`V34nModelTests`、`ANEColdStartTests`（預設跳過） |

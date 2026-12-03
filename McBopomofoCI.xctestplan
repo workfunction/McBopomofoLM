@@ -37,6 +37,7 @@
         "V34pModelTests",
         "V34qModelTests",
         "V34qPauseModelTests",
+        "V34rModelTests",
         "SlothEDecoderTests\/testDecoderScoresMatchCoreMLReference",
         "SlothEDecoderTests\/testDecoderPinKeepsTheTaiwanFormOfChang4",
         "SlothEDecoderTests\/testEnginePathMatchesWalk2AprimeWithTheSameCoreMLModels",

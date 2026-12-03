@@ -109,6 +109,8 @@
 		00C8AF6043D2B00BE070BD9A /* SlothERuntime.mm in Sources */ = {isa = PBXBuildFile; fileRef = 3348ABA1D314184E203DEC43 /* SlothERuntime.mm */; };
 		859EE7F62136BA2FF6E601C2 /* SlothECorrection.mm in Sources */ = {isa = PBXBuildFile; fileRef = 8D725473075100B257C34A62 /* SlothECorrection.mm */; };
 		244207CC9C12C63497617C44 /* SlothECorrectionLog.mm in Sources */ = {isa = PBXBuildFile; fileRef = D41B1872CFD3E83CDBDF8A21 /* SlothECorrectionLog.mm */; };
+		5A1E4B7C9D0F2A3B4C5D6E01 /* SlothELearnedPicks.mm in Sources */ = {isa = PBXBuildFile; fileRef = 5A1E4B7C9D0F2A3B4C5D6E03 /* SlothELearnedPicks.mm */; };
+		5A1E4B7C9D0F2A3B4C5D6E04 /* V34rTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1E4B7C9D0F2A3B4C5D6E05 /* V34rTests.swift */; };
 		88FD45EB2472F50F8BB6D83D /* V34qTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCA16004B924B011E5FE5A62 /* V34qTests.swift */; };
 		F8F7D98D8D6B1A8B5769CD53 /* SlothE in Resources */ = {isa = PBXBuildFile; fileRef = AB1CEEED7D980BE117153A7C /* SlothE */; };
 		DE95874FD92EB29E60F9307B /* SlothETests.mm in Sources */ = {isa = PBXBuildFile; fileRef = 60C87A3C9C44E99EEF85E3D5 /* SlothETests.mm */; };
@@ -308,6 +310,9 @@
 		8D725473075100B257C34A62 /* SlothECorrection.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = SlothECorrection.mm; sourceTree = "<group>"; };
 		3315928E56AF6467EE49D954 /* SlothECorrectionLog.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SlothECorrectionLog.h; sourceTree = "<group>"; };
 		D41B1872CFD3E83CDBDF8A21 /* SlothECorrectionLog.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = SlothECorrectionLog.mm; sourceTree = "<group>"; };
+		5A1E4B7C9D0F2A3B4C5D6E02 /* SlothELearnedPicks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SlothELearnedPicks.h; sourceTree = "<group>"; };
+		5A1E4B7C9D0F2A3B4C5D6E03 /* SlothELearnedPicks.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = SlothELearnedPicks.mm; sourceTree = "<group>"; };
+		5A1E4B7C9D0F2A3B4C5D6E05 /* V34rTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V34rTests.swift; sourceTree = "<group>"; };
 		FCA16004B924B011E5FE5A62 /* V34qTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = V34qTests.swift; sourceTree = "<group>"; };
 		AB1CEEED7D980BE117153A7C /* SlothE */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SlothE; path = SlothE/Bundle/SlothE; sourceTree = SOURCE_ROOT; };
 		60C87A3C9C44E99EEF85E3D5 /* SlothETests.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = SlothETests.mm; sourceTree = "<group>"; };
@@ -650,6 +655,7 @@
 				A34F0012B3E04D9AB1C2D3E4 /* V34nTests.swift */,
 				A34F0014B3E04D9AB1C2D3E4 /* V34pTests.swift */,
 				FCA16004B924B011E5FE5A62 /* V34qTests.swift */,
+				5A1E4B7C9D0F2A3B4C5D6E05 /* V34rTests.swift */,
 				A34F0016B3E04D9AB1C2D3E4 /* SlothEModelStoreTests.mm */,
 				7A63687C7CAC3A4BF7B908AB /* V33FirstUseTests.swift */,
 				967A467D1C931E6F7B13AAA3 /* V33OptionsTests.swift */,
@@ -675,6 +681,8 @@
 				8D725473075100B257C34A62 /* SlothECorrection.mm */,
 				3315928E56AF6467EE49D954 /* SlothECorrectionLog.h */,
 				D41B1872CFD3E83CDBDF8A21 /* SlothECorrectionLog.mm */,
+				5A1E4B7C9D0F2A3B4C5D6E02 /* SlothELearnedPicks.h */,
+				5A1E4B7C9D0F2A3B4C5D6E03 /* SlothELearnedPicks.mm */,
 				B9816549A3125740B68CAC39 /* SlothEWalk.h */,
 				FE6EB5E72E7743D999452B99 /* SlothEWalk.cpp */,
 				33F8E7B58F939EAA76BC3830 /* SlothEDecoder.h */,
@@ -902,6 +910,7 @@
 				00C8AF6043D2B00BE070BD9A /* SlothERuntime.mm in Sources */,
 				859EE7F62136BA2FF6E601C2 /* SlothECorrection.mm in Sources */,
 				244207CC9C12C63497617C44 /* SlothECorrectionLog.mm in Sources */,
+				5A1E4B7C9D0F2A3B4C5D6E01 /* SlothELearnedPicks.mm in Sources */,
 				A6D49FA9891FD3E9E5283BBE /* SlothEWalk.cpp in Sources */,
 				08FC87A377AD7E5B9E17D9A3 /* SlothEDecoder.cpp in Sources */,
 				1AA3C739E35FCD5836806FE6 /* SlothEPipeline.cpp in Sources */,
@@ -966,6 +975,7 @@
 				A34F0013B3E04D9AB1C2D3E4 /* V34nTests.swift in Sources */,
 				A34F0015B3E04D9AB1C2D3E4 /* V34pTests.swift in Sources */,
 				88FD45EB2472F50F8BB6D83D /* V34qTests.swift in Sources */,
+				5A1E4B7C9D0F2A3B4C5D6E04 /* V34rTests.swift in Sources */,
 				A34F0017B3E04D9AB1C2D3E4 /* SlothEModelStoreTests.mm in Sources */,
 				A34F0019B3E04D9AB1C2D3E4 /* ANEColdStartTests.swift in Sources */,
 				A34F001BB3E04D9AB1C2D3E4 /* V34pCacheHitTests.swift in Sources */,
