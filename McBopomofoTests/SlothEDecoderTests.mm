@@ -12,6 +12,7 @@
 #import <XCTest/XCTest.h>
 #import <mach/mach.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #import "LanguageModelManager.h"
@@ -35,6 +36,24 @@
 #include "SlothEPipeline.h"
 #include "SlothEWalk.h"
 #include "SlothEV34TestSupport.h"
+
+// v3.4r (macOS 26, reports/v34-app.md §27.4): with SLOTHE_DUMP_DIR set, a reference test also writes the numbers it
+// computed (as %.17g strings), so two builds can be compared on one Mac (lab/ane26/diff_vs_v34q.py).
+static void SlothEDumpValues(NSString *name, NSArray<NSString *> *values)
+{
+    NSString *dir = NSProcessInfo.processInfo.environment[@"SLOTHE_DUMP_DIR"];
+    if (dir.length == 0) {
+        return;
+    }
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:values options:0 error:nil];
+    [data writeToFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".json"]] atomically:YES];
+}
+
+static NSString *SlothEDumpNumber(double v)
+{
+    return [NSString stringWithFormat:@"%.17g", v];
+}
 
 using namespace McBopomofoSlothE;
 
@@ -269,6 +288,7 @@ std::string V34Tail(const std::string &s, size_t n)
     // every dev call of the reference (all t16), then long contexts (t32 / t64 / t96)
     std::vector<double> diffs;
     std::map<size_t, int> byLength;
+    NSMutableArray<NSString *> *dump = [NSMutableArray array];
     NSUInteger calls = 0;
     for (NSDictionary *row in FixtureRows(@"v2_parity.jsonl")) {
         for (NSArray *call in row[@"calls"]) {
@@ -280,6 +300,9 @@ std::string V34Tail(const std::string &s, size_t n)
             DecoderCallStats st;
             XCTAssertTrue(gDecoder->score(std::string([call[0] UTF8String]), cands, &got, &st));
             NSArray *want = call[2];
+            for (double g : got) {
+                [dump addObject:SlothEDumpNumber(g)];
+            }
             for (size_t k = 0; k < got.size() && k < want.count; ++k) {
                 diffs.push_back(std::fabs(got[k] - [want[k] doubleValue]));
             }
@@ -311,6 +334,9 @@ std::string V34Tail(const std::string &s, size_t n)
         lengthMatch += st.length == [row[@"T"] unsignedIntegerValue];
         ++byLength[st.length];
         NSArray *wantScores = row[@"scores"];
+        for (double g : got) {
+            [dump addObject:SlothEDumpNumber(g)];
+        }
         for (size_t k = 0; k < got.size() && k < wantScores.count; ++k) {
             longDiffs.push_back(std::fabs(got[k] - [wantScores[k] doubleValue]));
         }
@@ -320,6 +346,7 @@ std::string V34Tail(const std::string &s, size_t n)
     for (const auto &[T, n] : byLength) {
         [lens appendFormat:@" t%zu=%d", T, n];
     }
+    SlothEDumpValues(@"testDecoderScoresMatchCoreMLReference", dump);
     NSLog(@"SLOTHE_DECODER scores vs coremltools: dev calls=%lu |d| max=%.2e p99=%.2e | long calls=%lu sequences_equal=%lu function_equal=%lu |d| max=%.2e | functions used:%@",
         (unsigned long)calls, DecPct(diffs, 100), DecPct(diffs, 99), (unsigned long)longCalls, (unsigned long)seqMatch, (unsigned long)lengthMatch, DecPct(longDiffs, 100), lens);
     XCTAssertGreaterThan(calls, 1000u);
@@ -1474,6 +1501,7 @@ static BOOL WaitUntil(BOOL (^done)(void), double seconds)
     XCTAssertEqual(byT.size(), 3u);
     NSMutableArray *report = [NSMutableArray array];
     NSUInteger requestsBefore = runtime.decoderLazyLoadsRequested;
+    NSMutableArray<NSString *> *lazyDump = [NSMutableArray array];
     for (const auto &entry : byT) {
         const size_t T = entry.first;
         NSDictionary *row = entry.second;
@@ -1496,6 +1524,9 @@ static BOOL WaitUntil(BOOL (^done)(void), double seconds)
         double firstCallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
         XCTAssertEqual(st.length, T);
         NSArray *want = row[@"scores"];
+        for (double g : scores) {
+            [lazyDump addObject:SlothEDumpNumber(g)];
+        }
         for (size_t k = 0; k < scores.size(); ++k) {
             XCTAssertEqual(scores[k], [want[k] doubleValue], @"t%zu cand %zu", T, k);
         }
@@ -1504,6 +1535,7 @@ static BOOL WaitUntil(BOOL (^done)(void), double seconds)
                                                      T, availableMs, [info[@"loadMs"] doubleValue], [info[@"planMs"] doubleValue], [info[@"probeMs"] doubleValue],
                                                      [info[@"aneCostPercent"] doubleValue], firstCallMs]];
     }
+    SlothEDumpValues(@"testLongerFunctionsLoadOnFirstNeedAndThenMatchTheReference", lazyDump);
     XCTAssertEqual(runtime.decoderLazyLoadsRequested - requestsBefore, 3u, @"one load per function");
     XCTAssertEqual(runtime.decoderLazyLoadsDone, 3u);
     XCTAssertGreaterThanOrEqual(runtime.decoderUnavailableRequests, 6u);
@@ -1709,6 +1741,843 @@ static BOOL WaitUntil(BOOL (^done)(void), double seconds)
     XCTAssertTrue([text containsString:@"compile cache cleared (a decoder function failed its check last run)"]);
     XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:marker]);
     XCTAssertTrue(next.decoderLoaded);
+}
+
+@end
+
+// ---------------------------------------------------------------------------
+// v3.4r (reports/ane26.md): a next-token function whose Neural Engine load fails runs on the GPU. The rule these
+// tests hold the R lines to, keyed on the load result and never on the OS version: n16 and the t functions are on
+// the Neural Engine; n32 / n64 / n96 are on the Neural Engine, or on the GPU only after a load_error there and with a
+// probe within the 25 ms limit. The fault hooks exist in Debug builds only (Sol r56).
+
+@interface V34rNextFallbackModelTests : XCTestCase
+@end
+
+@implementation V34rNextFallbackModelTests
+
+static const double kV34rGPUProbeLimitMs = 25.0;
+
+- (void)tearDown
+{
+#if DEBUG  // the fault hooks exist in Debug builds only (Sol r56/r57)
+    SetNextLoadFaultsForTesting(ComputeUnits::kCPUAndNeuralEngine, NextLoadFault::kModelLoad, 0);
+    SetNextLoadFaultsForTesting(ComputeUnits::kCPUAndGPU, NextLoadFault::kModelLoad, 0);
+#endif
+    [super tearDown];
+}
+
+// nil when the R row of decoder.n{T} keeps the rule, else what is wrong.
+static NSString *V34rNextRowProblem(NSArray<NSString *> *row, size_t T)
+{
+    if (row.count != 10) {
+        return [NSString stringWithFormat:@"malformed R row %@", row];
+    }
+    if (![row[4] isEqualToString:@"ok"]) {
+        return [NSString stringWithFormat:@"n%zu not usable: %@", T, row[4]];
+    }
+    if ([row[3] isEqualToString:@"ane"]) {
+        return [row[9] containsString:@"ane="] ? @"an ANE row with a failed ANE attempt" : nil;
+    }
+    if (![row[3] isEqualToString:@"gpu"]) {
+        return [NSString stringWithFormat:@"n%zu on %@", T, row[3]];
+    }
+    if (T == 16) {
+        return @"n16 must stay on the Neural Engine";
+    }
+    if (![row[9] hasPrefix:@"ane=load_error:"]) {
+        return [NSString stringWithFormat:@"n%zu on the GPU without a load_error on the Neural Engine: %@", T, row[9]];
+    }
+    if (row[7].length == 0 || row[7].doubleValue > kV34rGPUProbeLimitMs) {
+        return [NSString stringWithFormat:@"n%zu GPU probe %@ ms over %.0f ms", T, row[7], kV34rGPUProbeLimitMs];
+    }
+    return nil;
+}
+
+static NSArray<NSString *> *V34rRowFor(NSString *log, NSString *model)
+{
+    for (NSArray<NSString *> *r in RuntimeRows(log)) {
+        if (r.count > 2 && [r[2] isEqualToString:model]) {
+            return r;
+        }
+    }
+    return nil;
+}
+
+// Requests n{T} lazily and waits for its R row.
+static NSArray<NSString *> *V34rLoadNext(SlothERuntime *runtime, NSString *log, size_t T, double seconds)
+{
+    [runtime decoder]->requestFunction(true, T);
+    NSString *model = [NSString stringWithFormat:@"decoder.n%zu", T];
+    __block NSArray<NSString *> *row = nil;
+    WaitUntil(^{
+        [runtime flushLog];
+        row = V34rRowFor(log, model);
+        return (BOOL)(row != nil);
+    }, seconds);
+    return row;
+}
+
+- (SlothERuntime *)loadedRuntimeWithLog:(NSString *)log
+{
+    SlothERuntime *runtime = [[SlothERuntime alloc] initWithResourcePath:DecResources() logPath:log];
+    XCTAssertTrue([runtime loadSynchronously]);
+    XCTAssertTrue(runtime.decoderLoaded);
+    return runtime;
+}
+
+#if DEBUG  // the three tests below use the fault hooks (Debug builds only, Sol r57)
+// The fallback on any OS: n16 (which compiles on every Neural Engine) is refused by the hook, runs on the GPU, says so
+// on its R line with the failed attempt's time, and gives the same distribution as the Neural Engine's n16.
+- (void)testASimulatedANELoadFailureRunsTheNextTokenFunctionOnTheGPU
+{
+    Decoder *reference = [SlothERuntime.sharedLoadedRuntimeForTesting decoder];  // loaded before the hook is set
+    XCTAssertTrue(reference != nullptr && reference->isFunctionLoaded(true, 16));
+    NSString *log = LazyTempLog();
+    SlothERuntime *runtime = [self loadedRuntimeWithLog:log];
+    Decoder *decoder = [runtime decoder];
+    SetNextANELoadFailuresForTesting(1);
+    NSArray<NSString *> *row = V34rLoadNext(runtime, log, 16, 300);
+    XCTAssertNotNil(row, @"n16 never reported");
+    XCTAssertEqualObjects(row[3], @"gpu", @"%@", row);
+    XCTAssertEqualObjects(row[4], @"ok", @"%@", row);
+    XCTAssertTrue([row[9] hasPrefix:@"ane=load_error:"], @"%@", row);
+    XCTAssertGreaterThanOrEqual(row[5].doubleValue, [[row[9] substringFromIndex:@"ane=load_error:".length] doubleValue], @"load_ms covers the failed attempt");
+    XCTAssertLessThanOrEqual(row[7].doubleValue, kV34rGPUProbeLimitMs);
+    XCTAssertTrue(decoder->isFunctionLoaded(true, 16));
+    double maxDelta = 0;
+    NSUInteger sameTop = 0, contexts = 0;
+    for (NSString *ctx in @[ @"一", @"今天天氣", @"我們明天", @"這個問題" ]) {
+        std::vector<float> gpu, ane;
+        DecoderCallStats s1, s2;
+        XCTAssertTrue(decoder->nextTokenLogProbs(ctx.UTF8String, &gpu, &s1));
+        XCTAssertTrue(reference->nextTokenLogProbs(ctx.UTF8String, &ane, &s2));
+        XCTAssertEqual(s1.length, 16u);
+        if (gpu.size() != ane.size() || gpu.empty()) {
+            XCTFail(@"vocabulary sizes %zu / %zu", gpu.size(), ane.size());
+            continue;
+        }
+        std::vector<size_t> order(ane.size());
+        for (size_t k = 0; k < order.size(); ++k) {
+            order[k] = k;
+        }
+        std::partial_sort(order.begin(), order.begin() + 20, order.end(), [&ane](size_t a, size_t b) { return ane[a] > ane[b]; });
+        for (size_t k = 0; k < 20; ++k) {
+            maxDelta = std::max(maxDelta, (double)std::fabs(gpu[order[k]] - ane[order[k]]));
+        }
+        sameTop += std::max_element(gpu.begin(), gpu.end()) - gpu.begin() == (long)order[0];
+        ++contexts;
+    }
+    NSLog(@"SLOTHE_V34R simulated ANE load failure: %@ | GPU vs ANE n16: top-1 %lu/%lu, max |d log p| on the ANE top-20 %.3f",
+          [row componentsJoinedByString:@" "], (unsigned long)sameTop, (unsigned long)contexts, maxDelta);
+    XCTAssertGreaterThanOrEqual(sameTop, 3u);
+    XCTAssertLessThan(maxDelta, 1.5);  // ANE vs CPU on the shipped functions: max 1.27 (reports/ane-dec.md)
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+}
+
+// The GPU fails too: the function stays failed for the process and is not requested again.
+- (void)testAGPUFailureAfterTheANELoadFailureLeavesTheFunctionFailed
+{
+    NSString *log = LazyTempLog();
+    SlothERuntime *runtime = [self loadedRuntimeWithLog:log];
+    Decoder *decoder = [runtime decoder];
+    SetNextANELoadFailuresForTesting(1);
+    SetNextLoadFaultsForTesting(ComputeUnits::kCPUAndGPU, NextLoadFault::kModelLoad, 1);
+    NSArray<NSString *> *row = V34rLoadNext(runtime, log, 16, 300);
+    XCTAssertEqualObjects(row[3], @"none", @"%@", row);
+    XCTAssertEqualObjects(row[4], @"load_error", @"%@", row);
+    XCTAssertTrue([row[9] hasPrefix:@"ane=load_error:"], @"the fallback was tried: %@", row);
+    XCTAssertFalse(decoder->isFunctionLoaded(true, 16));
+    NSUInteger requested = runtime.decoderLazyLoadsRequested;
+    std::vector<float> lp;
+    DecoderCallStats st;
+    for (int k = 0; k < 3; ++k) {
+        XCTAssertFalse(decoder->nextTokenLogProbs("一", &lp, &st));
+        XCTAssertTrue(st.unavailable);
+    }
+    XCTAssertEqual(runtime.decoderLazyLoadsRequested, requested, @"a failed function is not loaded again");
+    NSLog(@"SLOTHE_V34R ANE and GPU both refused: %@", [row componentsJoinedByString:@" "]);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+}
+
+// Sol r56: a model the Neural Engine loaded whose probe predictions or inputs fail is not a compile failure: no GPU
+// attempt (no ane= on the R line), and the function stays failed as before v3.4r.
+- (void)testAProbeOrInputFailureOnTheANEDoesNotFallBackToTheGPU
+{
+    for (NSNumber *f in @[ @(static_cast<int>(NextLoadFault::kProbe)), @(static_cast<int>(NextLoadFault::kInputs)) ]) {
+        NextLoadFault fault = static_cast<NextLoadFault>(f.intValue);
+        NSString *log = LazyTempLog();
+        SlothERuntime *runtime = [self loadedRuntimeWithLog:log];
+        Decoder *decoder = [runtime decoder];
+        SetNextLoadFaultsForTesting(ComputeUnits::kCPUAndNeuralEngine, fault, 1);
+        NSArray<NSString *> *row = V34rLoadNext(runtime, log, 16, 300);
+        SetNextLoadFaultsForTesting(ComputeUnits::kCPUAndNeuralEngine, fault, 0);
+        XCTAssertEqualObjects(row[3], @"none", @"fault %@: %@", f, row);
+        XCTAssertEqualObjects(row[4], @"load_error", @"fault %@: %@", f, row);
+        XCTAssertFalse([row[9] containsString:@"ane="], @"fault %@: no GPU attempt: %@", f, row);
+        XCTAssertFalse(decoder->isFunctionLoaded(true, 16));
+        NSUInteger requested = runtime.decoderLazyLoadsRequested;
+        std::vector<float> lp;
+        DecoderCallStats st;
+        XCTAssertFalse(decoder->nextTokenLogProbs("一", &lp, &st));
+        XCTAssertEqual(runtime.decoderLazyLoadsRequested, requested, @"stays failed");
+        NSLog(@"SLOTHE_V34R fault %@ on the ANE: %@", f, [row componentsJoinedByString:@" "]);
+        [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+    }
+}
+
+#endif
+
+// The real loads, no hook: every next-token function keeps the rule above. On macOS 26 (reports/ane26.md) n32 / n64 /
+// n96 take the GPU path; on macOS 27 they load on the Neural Engine. The log line says which.
+- (void)testEveryNextTokenFunctionIsOnTheANEOrOnTheGPUAfterAnANELoadError
+{
+    NSString *log = LazyTempLog();
+    SlothERuntime *runtime = [self loadedRuntimeWithLog:log];
+    Decoder *decoder = [runtime decoder];
+    NSMutableArray *lines = [NSMutableArray array];
+    for (size_t T : { 16, 32, 64, 96 }) {
+        NSArray<NSString *> *row = V34rLoadNext(runtime, log, T, 600);
+        XCTAssertNotNil(row, @"n%zu never reported", T);
+        if (row == nil) {
+            continue;
+        }
+        NSString *problem = V34rNextRowProblem(row, T);
+        XCTAssertNil(problem, @"%@", problem);
+        XCTAssertTrue(decoder->isFunctionLoaded(true, T), @"n%zu", T);
+        [lines addObject:[NSString stringWithFormat:@"n%zu %@ load %@ ms probe %@ ms %@", T, row[3], row[5], row[7], row[9]]];
+    }
+    for (NSUInteger chars : { 1, 20, 40, 64 }) {  // one left text per function (n16 / n32 / n64 / n96)
+        std::string text;
+        for (NSUInteger k = 0; k < chars; ++k) {
+            text += "一";
+        }
+        std::vector<float> lp;
+        DecoderCallStats st;
+        XCTAssertTrue(decoder->nextTokenLogProbs(text, &lp, &st), @"%lu chars", (unsigned long)chars);
+        XCTAssertFalse(lp.empty());
+    }
+    NSLog(@"SLOTHE_V34R next-token placement on this Mac (%@): %@", NSProcessInfo.processInfo.operatingSystemVersionString,
+          [lines componentsJoinedByString:@" | "]);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+}
+
+@end
+
+// ---------------------------------------------------------------------------
+// v3.4r §27.6: Neural Engine refusals of the next-token functions are remembered per (OS build, model set id,
+// function) across restarts, and an n{T} Neural Engine attempt never holds up a t{T} load. No model below.
+
+@interface V34rANERefusalStoreTests : XCTestCase
+@end
+
+@implementation V34rANERefusalStoreTests
+
+static NSString *V34rRefusalTempPath(void)
+{
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"v34r-refusals-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    return [dir stringByAppendingPathComponent:@"slothe-ane-refusals.json"];
+}
+
+static NSDictionary *V34rRefusalFile(NSString *path)
+{
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    return data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+}
+
+- (void)testARefusalIsKeptForItsOSBuildAndModelSetOnly
+{
+    NSString *path = V34rRefusalTempPath();
+    SlothEANERefusals *a = [[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"];
+    XCTAssertFalse([a isRefused:@"n32"]);
+    XCTAssertTrue([a noteRefused:@"n32" milliseconds:55123.4]);
+    XCTAssertFalse([a noteRefused:@"n32" milliseconds:1], @"known already");
+    XCTAssertTrue([a noteRefused:@"n96" milliseconds:105000]);
+    NSDictionary *file = V34rRefusalFile(path);
+    XCTAssertEqualObjects(file[@"v"], @1);
+    XCTAssertEqualObjects(file[@"os"], @"25G342");
+    XCTAssertEqualObjects(file[@"set"], @"aaaaaaaaaaaaaaaa");
+    XCTAssertEqualObjects([file[@"refused"] allKeys].count == 2 ? file[@"refused"][@"n32"][@"ms"] : nil, @55123);
+    NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    XCTAssertEqual([attributes[NSFilePosixPermissions] unsignedShortValue], 0600);
+    NSArray *left = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:path.stringByDeletingLastPathComponent error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF CONTAINS '.tmp'"]];
+    XCTAssertEqual(left.count, 0u, @"no temporary file left: %@", left);
+
+    // the next start with the same key: known, without asking Core ML
+    SlothEANERefusals *b = [[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"];
+    XCTAssertEqualObjects(b.refusedFunctions, (@[ @"n32", @"n96" ]));
+    XCTAssertFalse([b isRefused:@"n64"]);
+    // a new OS build, or a new model set: nothing is known, so the Neural Engine is tried again
+    XCTAssertEqualObjects([[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G400" setID:@"aaaaaaaaaaaaaaaa"].refusedFunctions, @[]);
+    SlothEANERefusals *newSet = [[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"bbbbbbbbbbbbbbbb"];
+    XCTAssertEqualObjects(newSet.refusedFunctions, @[]);
+    // what the new key learns replaces the file: the old key's entries are gone
+    XCTAssertTrue([newSet noteRefused:@"n64" milliseconds:6400]);
+    XCTAssertEqualObjects(V34rRefusalFile(path)[@"set"], @"bbbbbbbbbbbbbbbb");
+    XCTAssertEqualObjects([V34rRefusalFile(path)[@"refused"] allKeys], @[ @"n64" ]);
+    XCTAssertEqualObjects([[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"].refusedFunctions, @[]);
+    [NSFileManager.defaultManager removeItemAtPath:path.stringByDeletingLastPathComponent error:nil];
+}
+
+- (void)testWithoutAPathOrAFullKeyARefusalStaysInThisObject
+{
+    SlothEANERefusals *memory = [[SlothEANERefusals alloc] initWithPath:nil osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"];
+    XCTAssertTrue([memory noteRefused:@"n32" milliseconds:1]);
+    XCTAssertTrue([memory isRefused:@"n32"]);
+    for (NSArray *key in @[ @[ @"", @"aaaaaaaaaaaaaaaa" ], @[ @"25G342", @"" ] ]) {
+        NSString *path = V34rRefusalTempPath();
+        SlothEANERefusals *r = [[SlothEANERefusals alloc] initWithPath:path osBuild:key[0] setID:key[1]];
+        XCTAssertTrue([r noteRefused:@"n32" milliseconds:1]);
+        XCTAssertTrue([r isRefused:@"n32"]);
+        XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:path], @"key %@: nothing written", key);
+    }
+}
+
+- (void)testOnlyNextTokenFunctionNamesAreKeptOrRead
+{
+    NSString *path = V34rRefusalTempPath();
+    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    NSNumber *now = @(llround(NSDate.date.timeIntervalSince1970));
+    NSDictionary *root = @{ @"v" : @1, @"os" : @"25G342", @"set" : @"aaaaaaaaaaaaaaaa",
+                            @"refused" : @{ @"n32" : @{ @"ms" : @5, @"at" : now }, @"t32" : @{ @"ms" : @5, @"at" : now }, @"../n64" : @{ @"ms" : @5, @"at" : now },
+                                            @"n96" : @"x", @"n16" : @{}, @"n64" : @{ @"ms" : @5 } } };
+    [[NSJSONSerialization dataWithJSONObject:root options:0 error:nil] writeToFile:path atomically:YES];
+    SlothEANERefusals *r = [[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"];
+    XCTAssertEqualObjects(r.refusedFunctions, @[ @"n32" ]);
+    XCTAssertFalse([r noteRefused:@"t32" milliseconds:1], @"a t function never falls back");
+    XCTAssertFalse([r noteRefused:@"n3x" milliseconds:1]);
+    [@"{not json" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    XCTAssertEqualObjects([[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"].refusedFunctions, @[]);
+    [NSFileManager.defaultManager removeItemAtPath:path.stringByDeletingLastPathComponent error:nil];
+}
+
+// Sol r58: a link, a FIFO or another non-regular entry at the path is not read (and opening it does not block); the next
+// write replaces the entry itself (a link's target is not touched). A folder at the path stays.
+- (void)testANonRegularEntryIsNotReadAndIsReplacedByTheNextWrite
+{
+    NSString *path = V34rRefusalTempPath();
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *target = [dir stringByAppendingPathComponent:@"elsewhere.json"];
+    NSDictionary *root = @{ @"v" : @1, @"os" : @"25G342", @"set" : @"aaaaaaaaaaaaaaaa", @"refused" : @{ @"n32" : @{ @"ms" : @5, @"at" : @(llround(NSDate.date.timeIntervalSince1970)) } } };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+    [data writeToFile:target atomically:YES];
+    XCTAssertTrue([NSFileManager.defaultManager createSymbolicLinkAtPath:path withDestinationPath:target error:nil]);
+    SlothEANERefusals *r = [[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"];
+    XCTAssertEqualObjects(r.refusedFunctions, @[], @"a link is not read");
+    XCTAssertTrue([r noteRefused:@"n64" milliseconds:1]);
+    XCTAssertNil([NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:path error:nil], @"the link itself was replaced");
+    XCTAssertEqualObjects([V34rRefusalFile(path)[@"refused"] allKeys], @[ @"n64" ]);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:target], data, @"its target was not written");
+
+    // a FIFO with no writer: the read must neither block nor take it; the write replaces it with a regular file
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    XCTAssertEqual(mkfifo(path.fileSystemRepresentation, 0600), 0);
+    __block SlothEANERefusals *f = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        f = [[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"];
+        dispatch_semaphore_signal(done);
+    });
+    XCTAssertEqual(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0, @"reading a FIFO blocked");
+    XCTAssertEqualObjects(f.refusedFunctions, @[]);
+    XCTAssertTrue([f noteRefused:@"n96" milliseconds:1]);
+    struct stat st;
+    XCTAssertEqual(lstat(path.fileSystemRepresentation, &st), 0);
+    XCTAssertTrue(S_ISREG(st.st_mode), @"the FIFO was replaced by a regular file");
+    XCTAssertEqual(st.st_mode & 0777, 0600);
+    XCTAssertEqualObjects([V34rRefusalFile(path)[@"refused"] allKeys], @[ @"n96" ]);
+
+    // a folder at the path stays (a rename cannot replace it); the refusal is still kept in memory
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:path withIntermediateDirectories:NO attributes:nil error:nil];
+    SlothEANERefusals *d = [[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"];
+    XCTAssertTrue([d noteRefused:@"n64" milliseconds:1]);
+    XCTAssertTrue([d isRefused:@"n64"]);
+    BOOL isDirectory = NO;
+    XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&isDirectory] && isDirectory, @"a folder at the path stays");
+    NSArray *left = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF CONTAINS '.tmp'"]];
+    XCTAssertEqual(left.count, 0u, @"no temporary file left: %@", left);
+    [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+}
+
+// Sol r58: a refusal counts for 7 days; then the Neural Engine is tried again, and a new refusal starts a new 7 days.
+- (void)testARefusalExpiresAfterSevenDays
+{
+    XCTAssertEqual(SlothEANERefusals.lifetimeSeconds, 7 * 24 * 3600.0);
+    NSString *path = V34rRefusalTempPath();
+    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    double now = NSDate.date.timeIntervalSince1970;
+    double day = 24 * 3600;
+    NSDictionary *root = @{ @"v" : @1, @"os" : @"25G342", @"set" : @"aaaaaaaaaaaaaaaa",
+                            @"refused" : @{ @"n16" : @{ @"ms" : @5, @"at" : @(llround(now - 7.1 * day)) },  // expired
+                                            @"n32" : @{ @"ms" : @5, @"at" : @(llround(now - 6.9 * day)) },  // live
+                                            @"n64" : @{ @"ms" : @5, @"at" : @(llround(now + 2 * day)) } } };  // the clock went back
+    [[NSJSONSerialization dataWithJSONObject:root options:0 error:nil] writeToFile:path atomically:YES];
+    SlothEANERefusals *r = [[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"];
+    XCTAssertEqualObjects(r.refusedFunctions, @[ @"n32" ]);
+    XCTAssertFalse([r isRefused:@"n16"], @"expired: the Neural Engine gets one more attempt");
+    XCTAssertTrue([r noteRefused:@"n16" milliseconds:7]);  // refused again
+    XCTAssertFalse([r noteRefused:@"n32" milliseconds:7], @"still live");
+    NSDictionary *file = V34rRefusalFile(path);
+    XCTAssertEqualObjects([[file[@"refused"] allKeys] sortedArrayUsingSelector:@selector(compare:)], (@[ @"n16", @"n32" ]), @"the expired and the future entries are not written back");
+    XCTAssertEqualWithAccuracy([file[@"refused"][@"n16"][@"at"] doubleValue], now, 60, @"a new 7 days");
+    XCTAssertEqualObjects([[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"].refusedFunctions, (@[ @"n16", @"n32" ]));
+    [r forgetAll];
+    XCTAssertEqualObjects(r.refusedFunctions, @[]);
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:path]);
+    [NSFileManager.defaultManager removeItemAtPath:path.stringByDeletingLastPathComponent error:nil];
+}
+
+// Sol r58: a compile-cache clear requested by a marker (here the self-repair one) deletes the refusals file too.
+- (void)testAClearOfTheCompileCacheForgetsTheRefusals
+{
+    NSString *path = V34rRefusalTempPath();
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    SlothEANERefusals *r = [[SlothEANERefusals alloc] initWithPath:path osBuild:@"25G342" setID:@"aaaaaaaaaaaaaaaa"];
+    XCTAssertTrue([r noteRefused:@"n32" milliseconds:1]);
+    XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:path]);
+    SlothERuntime *runtime = [[SlothERuntime alloc] initWithResourcePath:@"/nonexistent" logPath:nil];
+    runtime.aneRefusalsPath = path;
+    runtime.aneCacheClearMarkerPathForTesting = [dir stringByAppendingPathComponent:@"slothe-clear-ane-cache-at-next-start"];
+    runtime.aneCacheInstallMarkerPathForTesting = [dir stringByAppendingPathComponent:@"slothe-clear-ane-cache-after-install"];
+    runtime.bundleVersionForTesting = NSUUID.UUID.UUIDString;
+    __block NSUInteger clears = 0;
+    runtime.clearActionForTesting = ^BOOL(NSString *why) {
+        ++clears;
+        return YES;
+    };
+    NSString *why = nil;
+    XCTAssertFalse([runtime consumeANECacheClearMarkerForTesting:&why], @"no marker: nothing cleared");
+    XCTAssertTrue([NSFileManager.defaultManager fileExistsAtPath:path], @"and nothing forgotten");
+    [@"t" writeToFile:runtime.aneCacheClearMarkerPathForTesting atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    XCTAssertTrue([runtime consumeANECacheClearMarkerForTesting:&why]);
+    XCTAssertEqual(clears, 1u);
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:path], @"the refusals went with the cache");
+    [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+}
+
+- (void)testTheApplicationKeepsItNextToItsCompileCacheAndKeysItOnTheOSBuild
+{
+    NSString *path = [SlothEANERefusals defaultPathForBundleIdentifier:@"org.example.ime"];
+    XCTAssertTrue([path hasSuffix:@"/Caches/org.example.ime/slothe-ane-refusals.json"], @"%@", path);
+    XCTAssertNil([SlothEANERefusals defaultPathForBundleIdentifier:nil]);
+    NSString *build = SlothEANERefusals.currentOSBuild;
+    XCTAssertNotNil([build rangeOfString:@"^[0-9]+[A-Z][0-9]+[a-z]?$" options:NSRegularExpressionSearch].location != NSNotFound ? build : nil, @"%@", build);
+    SlothERuntime *runtime = [[SlothERuntime alloc] initWithResourcePath:DecResources() logPath:nil];
+    XCTAssertNil(runtime.aneRefusalsPath, @"a test runtime writes nothing unless a test gives it a path");
+}
+
+- (void)testTheEagerPassCompilesEveryTFunctionBeforeAnyNFunction
+{
+    XCTAssertEqualObjects(SlothERuntime.eagerCompileOrder, (@[ @"t32", @"t64", @"t96", @"n16", @"n32", @"n64", @"n96" ]));
+}
+
+@end
+
+// With the models (CI skips these classes). The fault hooks exist in Debug builds only.
+
+@interface V34rANERefusalModelTests : XCTestCase
+@end
+
+@implementation V34rANERefusalModelTests
+
+- (void)tearDown
+{
+#if DEBUG
+    SetNextLoadFaultsForTesting(ComputeUnits::kCPUAndNeuralEngine, NextLoadFault::kModelLoad, 0);
+    SetNextLoadFaultsForTesting(ComputeUnits::kCPUAndGPU, NextLoadFault::kModelLoad, 0);
+    SetNextLoadDelayForTesting(ComputeUnits::kCPUAndNeuralEngine, 0, 0);
+    SetNextTPrecompileFailuresForTesting(0);
+    SetNextTLoadDelayForTesting(0, 0);
+#endif
+    [super tearDown];
+}
+
+- (SlothERuntime *)runtimeWithLog:(NSString *)log refusals:(nullable NSString *)path osBuild:(nullable NSString *)osBuild setID:(nullable NSString *)setID
+{
+    SlothERuntime *runtime = [[SlothERuntime alloc] initWithResourcePath:DecResources() logPath:log];
+    runtime.aneRefusalsPath = path;
+    runtime.aneRefusalsOSBuildForTesting = osBuild;
+    runtime.aneRefusalsSetIDForTesting = setID;
+    return runtime;
+}
+
+#if DEBUG
+// A refusal (n16, refused by the hook: it compiles on every Neural Engine) is written down; the next runtime with the
+// same OS build and model set goes to the GPU without a Neural Engine attempt; another OS build or model set tries the
+// Neural Engine again.
+- (void)testARememberedRefusalSendsTheNextStartStraightToTheGPUUntilTheOSOrTheModelsChange
+{
+    NSString *path = V34rRefusalTempPath();
+    NSString *logA = LazyTempLog();
+    SlothERuntime *a = [self runtimeWithLog:logA refusals:path osBuild:@"TEST1A" setID:nil];
+    XCTAssertTrue([a loadSynchronously] && a.decoderLoaded);
+    NSString *setID = a.aneRefusals.setID;
+    XCTAssertEqual(setID.length, 16u, @"the bundle manifest's set id");
+    SetNextANELoadFailuresForTesting(1);
+    NSArray<NSString *> *row = V34rLoadNext(a, logA, 16, 300);
+    XCTAssertEqualObjects(row[3], @"gpu", @"%@", row);
+    XCTAssertTrue([row[9] hasPrefix:@"ane=load_error:"], @"%@", row);
+    XCTAssertEqualObjects(a.aneRefusals.refusedFunctions, @[ @"n16" ]);
+    XCTAssertEqualObjects(V34rRefusalFile(path)[@"os"], @"TEST1A");
+    XCTAssertEqualObjects(V34rRefusalFile(path)[@"set"], setID);
+    XCTAssertNotNil(V34rRefusalFile(path)[@"refused"][@"n16"]);
+
+    // the next start: the hook stays armed and is never reached, because no Neural Engine load of n16 is made
+    NSString *logB = LazyTempLog();
+    SlothERuntime *b = [self runtimeWithLog:logB refusals:path osBuild:@"TEST1A" setID:nil];
+    XCTAssertTrue([b loadSynchronously] && b.decoderLoaded);
+    XCTAssertEqualObjects(b.aneRefusals.refusedFunctions, @[ @"n16" ]);
+    SetNextANELoadFailuresForTesting(1);
+    row = V34rLoadNext(b, logB, 16, 300);
+    XCTAssertEqualObjects(row[3], @"gpu", @"%@", row);
+    XCTAssertEqualObjects(row[4], @"ok", @"%@", row);
+    XCTAssertEqualObjects(row[9], @"ane=skipped(known_refusal)", @"%@", row);
+    XCTAssertEqual(PendingNextLoadFaultsForTesting(ComputeUnits::kCPUAndNeuralEngine), 1, @"no Neural Engine attempt");
+    XCTAssertTrue([b decoder]->isFunctionLoaded(true, 16));
+    NSLog(@"SLOTHE_V34R remembered refusal, next start: %@", [row componentsJoinedByString:@" "]);
+
+    // a new OS build: rechecked (the armed hook refuses it again, which the new key then remembers)
+    NSString *logC = LazyTempLog();
+    SlothERuntime *c = [self runtimeWithLog:logC refusals:path osBuild:@"TEST1B" setID:nil];
+    XCTAssertTrue([c loadSynchronously] && c.decoderLoaded);
+    XCTAssertEqualObjects(c.aneRefusals.refusedFunctions, @[]);
+    row = V34rLoadNext(c, logC, 16, 300);
+    XCTAssertTrue([row[9] hasPrefix:@"ane=load_error:"], @"the Neural Engine was tried: %@", row);
+    XCTAssertEqual(PendingNextLoadFaultsForTesting(ComputeUnits::kCPUAndNeuralEngine), 0);
+    XCTAssertEqualObjects(V34rRefusalFile(path)[@"os"], @"TEST1B");
+
+    // a new model set on that OS build: rechecked, and n16 really loads on the Neural Engine
+    NSString *logD = LazyTempLog();
+    SlothERuntime *d = [self runtimeWithLog:logD refusals:path osBuild:@"TEST1B" setID:@"0123456789abcdef"];
+    XCTAssertTrue([d loadSynchronously] && d.decoderLoaded);
+    XCTAssertEqualObjects(d.aneRefusals.refusedFunctions, @[]);
+    row = V34rLoadNext(d, logD, 16, 300);
+    XCTAssertEqualObjects(row[3], @"ane", @"%@", row);
+    XCTAssertFalse([row[9] containsString:@"ane="], @"%@", row);
+    XCTAssertEqualObjects(V34rRefusalFile(path)[@"set"], setID, @"nothing new was refused: the file is as the last refusal left it");
+    for (NSString *log in @[ logA, logB, logC, logD ]) {
+        [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+    }
+    [NSFileManager.defaultManager removeItemAtPath:path.stringByDeletingLastPathComponent error:nil];
+}
+
+// A model the Neural Engine loaded whose probe predictions or inputs failed is not a refusal: nothing is remembered.
+- (void)testAProbeOrInputFailureIsNotRemembered
+{
+    NSString *path = V34rRefusalTempPath();
+    for (NSNumber *f in @[ @(static_cast<int>(NextLoadFault::kProbe)), @(static_cast<int>(NextLoadFault::kInputs)) ]) {
+        NextLoadFault fault = static_cast<NextLoadFault>(f.intValue);
+        NSString *log = LazyTempLog();
+        SlothERuntime *runtime = [self runtimeWithLog:log refusals:path osBuild:@"TEST2" setID:nil];
+        XCTAssertTrue([runtime loadSynchronously] && runtime.decoderLoaded);
+        SetNextLoadFaultsForTesting(ComputeUnits::kCPUAndNeuralEngine, fault, 1);
+        NSArray<NSString *> *row = V34rLoadNext(runtime, log, 16, 300);
+        SetNextLoadFaultsForTesting(ComputeUnits::kCPUAndNeuralEngine, fault, 0);
+        XCTAssertEqualObjects(row[4], @"load_error", @"fault %@: %@", f, row);
+        XCTAssertEqualObjects(runtime.aneRefusals.refusedFunctions, @[], @"fault %@", f);
+        XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:path], @"fault %@: nothing written", f);
+        [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+    }
+    // and the next start tries the Neural Engine as usual
+    NSString *log = LazyTempLog();
+    SlothERuntime *next = [self runtimeWithLog:log refusals:path osBuild:@"TEST2" setID:nil];
+    XCTAssertTrue([next loadSynchronously] && next.decoderLoaded);
+    NSArray<NSString *> *row = V34rLoadNext(next, log, 16, 300);
+    XCTAssertEqualObjects(row[3], @"ane", @"%@", row);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+}
+
+// Sol r58: a refusal older than 7 days is tried on the Neural Engine once more (refused again here by the hook, which
+// then starts a new 7 days); a younger one still sends the load to the GPU.
+- (void)testAnExpiredRefusalIsTriedOnTheNeuralEngineAgain
+{
+    NSString *path = V34rRefusalTempPath();
+    NSString *log = LazyTempLog();
+    SlothERuntime *probe = [self runtimeWithLog:nil refusals:nil osBuild:nil setID:nil];
+    XCTAssertTrue([probe loadSynchronously] && probe.decoderLoaded);
+    NSString *setID = probe.aneRefusals.setID;
+    XCTAssertEqual(setID.length, 16u);
+    double now = NSDate.date.timeIntervalSince1970;
+    NSDictionary *root = @{ @"v" : @1, @"os" : @"TEST4", @"set" : setID,
+                            @"refused" : @{ @"n16" : @{ @"ms" : @55000, @"at" : @(llround(now - 8 * 24 * 3600)) },
+                                            @"n32" : @{ @"ms" : @55000, @"at" : @(llround(now - 24 * 3600)) } } };
+    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSJSONSerialization dataWithJSONObject:root options:0 error:nil] writeToFile:path atomically:YES];
+    SlothERuntime *runtime = [self runtimeWithLog:log refusals:path osBuild:@"TEST4" setID:nil];
+    XCTAssertTrue([runtime loadSynchronously] && runtime.decoderLoaded);
+    XCTAssertEqualObjects(runtime.aneRefusals.refusedFunctions, @[ @"n32" ]);
+    SetNextANELoadFailuresForTesting(1);
+    NSArray<NSString *> *row = V34rLoadNext(runtime, log, 16, 300);
+    XCTAssertEqualObjects(row[3], @"gpu", @"%@", row);
+    XCTAssertTrue([row[9] hasPrefix:@"ane=load_error:"], @"the Neural Engine was tried again: %@", row);
+    XCTAssertEqual(PendingNextLoadFaultsForTesting(ComputeUnits::kCPUAndNeuralEngine), 0);
+    XCTAssertEqualWithAccuracy([V34rRefusalFile(path)[@"refused"][@"n16"][@"at"] doubleValue], now, 120, @"refused again: a new 7 days");
+    row = V34rLoadNext(runtime, log, 32, 300);
+    XCTAssertEqualObjects(row[9], @"ane=skipped(known_refusal)", @"%@", row);
+    NSLog(@"SLOTHE_V34R expired refusal retried: %@", [row componentsJoinedByString:@" "]);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:path.stringByDeletingLastPathComponent error:nil];
+}
+
+// Sol r58 P1: the n gate stays shut while a t load is queued or running. With the eager pass off, a lazy t32 that takes
+// 8 s (hook) is requested, then n16: the n16 attempt starts only after t32 is loaded.
+- (void)testANextTokenAttemptDoesNotStartWhileATLoadIsPending
+{
+    const double slow = 8.0;
+    NSString *log = LazyTempLog();
+    SlothERuntime *runtime = [self runtimeWithLog:log refusals:nil osBuild:nil setID:nil];
+    XCTAssertTrue([runtime loadSynchronously] && runtime.decoderLoaded);
+    Decoder *decoder = [runtime decoder];
+    SetNextTLoadDelayForTesting(slow, 1);
+    SetNextLoadDelayForTesting(ComputeUnits::kCPUAndNeuralEngine, 0.001, 1);  // taken when the n16 attempt starts
+    auto t0 = std::chrono::steady_clock::now();
+    auto since = [t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    decoder->requestFunction(false, 32);
+    XCTAssertTrue(WaitUntil(^{ return (BOOL)(PendingNextTLoadDelaysForTesting() == 0); }, 10), @"the t32 load started");
+    decoder->requestFunction(true, 16);
+    __block double tReady = -1, nStart = -1;
+    XCTAssertTrue(WaitUntil(^{
+        if (tReady < 0 && (decoder->isFunctionLoaded(false, 32) || runtime.decoderLazyLoadsFailed > 0)) {
+            tReady = since();
+        }
+        if (nStart < 0 && PendingNextLoadDelaysForTesting(ComputeUnits::kCPUAndNeuralEngine) == 0) {
+            nStart = since();
+        }
+        return (BOOL)(tReady >= 0 && nStart >= 0);
+    }, 300));
+    XCTAssertTrue(decoder->isFunctionLoaded(false, 32));
+    XCTAssertGreaterThanOrEqual(nStart, slow - 0.1, @"the n16 attempt started while t32 was loading");
+    XCTAssertGreaterThanOrEqual(nStart + 0.05, tReady, @"n16 started at %.2f s, t32 ready at %.2f s", nStart, tReady);
+    NSArray<NSString *> *row = V34rLoadNext(runtime, log, 16, 300);
+    XCTAssertEqualObjects(row[4], @"ok", @"%@", row);
+    NSLog(@"SLOTHE_V34R n gate: t32 ready %.2f s, n16 attempt started %.2f s (lazy t32 took %.0f s by the hook)", tReady, nStart, slow);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+}
+
+// Sol r59 P1: with the eager pass off, n16 is requested first and then t32, whose load the hook makes take 8 s (a cold
+// compile). The n16 attempt waits until every t is ready (the runtime compiles the missing ones first), so the two never
+// overlap, and t32 does not wait for n16.
+- (void)testWithTheEagerPassOffANextTokenRequestedFirstStillWaitsForTheTLoad
+{
+    const double slow = 8.0;
+    NSString *log = LazyTempLog();
+    SlothERuntime *runtime = [self runtimeWithLog:log refusals:nil osBuild:nil setID:nil];
+    XCTAssertTrue([runtime loadSynchronously] && runtime.decoderLoaded);
+    XCTAssertFalse(runtime.eagerCompileAfterLoad);
+    Decoder *decoder = [runtime decoder];
+    SetNextTLoadDelayForTesting(slow, 1);
+    SetNextLoadDelayForTesting(ComputeUnits::kCPUAndNeuralEngine, 0.001, 1);  // taken when the n16 attempt starts
+    auto t0 = std::chrono::steady_clock::now();
+    auto since = [t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    decoder->requestFunction(true, 16);
+    decoder->requestFunction(false, 32);
+    __block double tStart = -1, tReady = -1, nStart = -1;
+    XCTAssertTrue(WaitUntil(^{
+        if (tStart < 0 && PendingNextTLoadDelaysForTesting() == 0) {
+            tStart = since();
+        }
+        if (tReady < 0 && (decoder->isFunctionLoaded(false, 32) || runtime.decoderLazyLoadsFailed > 0)) {
+            tReady = since();
+        }
+        if (nStart < 0 && PendingNextLoadDelaysForTesting(ComputeUnits::kCPUAndNeuralEngine) == 0) {
+            nStart = since();
+        }
+        return (BOOL)(tReady >= 0 && nStart >= 0);
+    }, 600));
+    XCTAssertTrue(decoder->isFunctionLoaded(false, 32));
+    XCTAssertLessThan(tStart, 3.0, @"t32 did not wait for n16");
+    XCTAssertGreaterThanOrEqual(nStart + 0.05, tReady, @"n16 started at %.2f s while t32 (ready %.2f s) was loading", nStart, tReady);
+    NSArray<NSString *> *row = V34rLoadNext(runtime, log, 16, 300);
+    XCTAssertEqualObjects(row[4], @"ok", @"%@", row);
+    NSLog(@"SLOTHE_V34R eager off, n16 first: t32 load started %.2f s, ready %.2f s; n16 attempt started %.2f s", tStart, tReady, nStart);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+}
+
+// Sol r58 P1: a t precompile that fails in the eager pass does not open the n gate. The pass loads that t function at
+// once (here slowly, by the hook) and no n attempt, eager or lazy, starts before it is loaded.
+- (void)testAFailedTPrecompileIsLoadedBeforeAnyNextTokenAttempt
+{
+    const double slow = 8.0;
+    NSString *log = LazyTempLog();
+    SlothERuntime *runtime = [self runtimeWithLog:log refusals:nil osBuild:nil setID:nil];
+    runtime.eagerCompileAfterLoad = YES;
+    SetNextTPrecompileFailuresForTesting(1);  // the pass's t32 precompile fails
+    SetNextTLoadDelayForTesting(slow, 1);     // the t32 load the pass then queues takes 8 s
+    SetNextLoadDelayForTesting(ComputeUnits::kCPUAndNeuralEngine, 0.001, 1);  // taken by the first n attempt
+    XCTAssertTrue([runtime loadSynchronously] && runtime.decoderLoaded);
+    auto t0 = std::chrono::steady_clock::now();
+    auto since = [t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    Decoder *decoder = [runtime decoder];
+    decoder->requestFunction(true, 16);  // as an early illegal reading would
+    __block double tReady = -1, nStart = -1;
+    XCTAssertTrue(WaitUntil(^{
+        if (tReady < 0 && (decoder->isFunctionLoaded(false, 32) || runtime.decoderLazyLoadsFailed > 0)) {
+            tReady = since();
+        }
+        if (nStart < 0 && PendingNextLoadDelaysForTesting(ComputeUnits::kCPUAndNeuralEngine) == 0) {
+            nStart = since();
+        }
+        return (BOOL)(tReady >= 0 && nStart >= 0 && runtime.eagerCompileDone);
+    }, 1800), @"%@", runtime.eagerCompileLog);
+    NSArray *eager = runtime.eagerCompileLog;
+    XCTAssertEqualObjects([eager valueForKey:@"name"], SlothERuntime.eagerCompileOrder);
+    XCTAssertEqualObjects(eager.firstObject[@"ok"], @NO, @"%@", eager.firstObject);
+    XCTAssertTrue(decoder->isFunctionLoaded(false, 32), @"the failed precompile was followed by a load");
+    XCTAssertGreaterThanOrEqual(nStart + 0.05, tReady, @"an n attempt started at %.2f s, before t32 was ready at %.2f s", nStart, tReady);
+    XCTAssertGreaterThanOrEqual(nStart, slow - 0.5);
+    NSLog(@"SLOTHE_V34R failed t32 precompile: t32 loaded %.2f s, first n attempt %.2f s; eager: %@", tReady, nStart,
+          [[eager valueForKey:@"name"] componentsJoinedByString:@","]);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+}
+
+// A lazy t load requested while a next-token function's Neural Engine attempt is under way does not wait for it
+// (the hook makes that attempt take 30 s and then fail, as the macOS 26 compiler does, slowly).
+- (void)testATLoadDoesNotWaitForASlowNextTokenANEAttempt
+{
+    const double slow = 30.0;
+    NSString *log = LazyTempLog();
+    SlothERuntime *runtime = [self runtimeWithLog:log refusals:nil osBuild:nil setID:nil];
+    XCTAssertTrue([runtime loadSynchronously] && runtime.decoderLoaded);
+    Decoder *decoder = [runtime decoder];
+    SetNextLoadDelayForTesting(ComputeUnits::kCPUAndNeuralEngine, slow, 1);
+    SetNextANELoadFailuresForTesting(1);
+    auto t0 = std::chrono::steady_clock::now();
+    decoder->requestFunction(true, 16);
+    XCTAssertTrue(WaitUntil(^{ return (BOOL)(PendingNextLoadDelaysForTesting(ComputeUnits::kCPUAndNeuralEngine) == 0); }, 10), @"the n16 attempt started");
+    decoder->requestFunction(false, 32);
+    XCTAssertTrue(WaitUntil(^{ return (BOOL)(decoder->isFunctionLoaded(false, 32) || runtime.decoderLazyLoadsFailed > 0); }, 120));
+    double t32Ready = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    [runtime flushLog];
+    XCTAssertTrue(decoder->isFunctionLoaded(false, 32));
+    XCTAssertNil(V34rRowFor(log, @"decoder.n16"), @"t32 was ready while the n16 attempt was still running");
+    XCTAssertLessThan(t32Ready, slow);
+    NSArray<NSString *> *row = V34rLoadNext(runtime, log, 16, 300);
+    double n16Ready = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    XCTAssertEqualObjects(row[3], @"gpu", @"%@", row);
+    XCTAssertGreaterThanOrEqual([[row[9] substringFromIndex:MIN(row[9].length, @"ane=load_error:".length)] doubleValue], slow * 1000 - 50, @"%@", row);
+    NSLog(@"SLOTHE_V34R t32 ready %.1f s after an n16 Neural Engine attempt of %.0f s began; n16 ready (GPU) at %.1f s: %@", t32Ready, slow, n16Ready, [row componentsJoinedByString:@" "]);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+}
+
+// The eager pass: every t step first; a refusal there (n16 by the hook; on macOS 26 also n32 / n64 / n96 for real) is
+// remembered, the lazy load then goes to the GPU without a second attempt, and the next start's pass skips it.
+- (void)testAnEagerRefusalIsRememberedForTheLazyLoadAndTheNextStart
+{
+    NSString *path = V34rRefusalTempPath();
+    NSString *log = LazyTempLog();
+    SlothERuntime *runtime = [self runtimeWithLog:log refusals:path osBuild:@"TEST3" setID:nil];
+    runtime.eagerCompileAfterLoad = YES;
+    SetNextANELoadFailuresForTesting(1);  // taken by the pass's n16 step (the t steps take none)
+    XCTAssertTrue([runtime loadSynchronously] && runtime.decoderLoaded);
+    XCTAssertTrue(WaitUntil(^{ return runtime.eagerCompileDone; }, 1800), @"%@", runtime.eagerCompileLog);
+    NSArray *first = runtime.eagerCompileLog;
+    XCTAssertEqualObjects([first valueForKey:@"name"], SlothERuntime.eagerCompileOrder);
+    NSMutableArray<NSString *> *refused = [NSMutableArray array];
+    for (NSDictionary *e in first) {
+        if (![e[@"ok"] boolValue]) {
+            XCTAssertTrue([e[@"name"] hasPrefix:@"n"], @"a t function failed to compile: %@ (Core ML flaked?)", e);
+            [refused addObject:e[@"name"]];
+        }
+    }
+    XCTAssertTrue([refused containsObject:@"n16"], @"%@", first);
+    XCTAssertEqualObjects(runtime.aneRefusals.refusedFunctions, [refused sortedArrayUsingSelector:@selector(compare:)]);
+    XCTAssertEqualObjects([[V34rRefusalFile(path)[@"refused"] allKeys] sortedArrayUsingSelector:@selector(compare:)], [refused sortedArrayUsingSelector:@selector(compare:)]);
+    NSArray<NSString *> *row = V34rLoadNext(runtime, log, 16, 300);
+    XCTAssertEqualObjects(row[3], @"gpu", @"%@", row);
+    XCTAssertEqualObjects(row[9], @"ane=skipped(known_refusal)", @"no second attempt in the same process: %@", row);
+
+    NSString *log2 = LazyTempLog();
+    SlothERuntime *next = [self runtimeWithLog:log2 refusals:path osBuild:@"TEST3" setID:nil];
+    next.eagerCompileAfterLoad = YES;
+    XCTAssertTrue([next loadSynchronously] && next.decoderLoaded);
+    XCTAssertTrue(WaitUntil(^{ return next.eagerCompileDone; }, 1800));
+    for (NSDictionary *e in next.eagerCompileLog) {
+        BOOL known = [refused containsObject:e[@"name"]];
+        XCTAssertEqualObjects(e[@"knownRefusal"], @(known), @"%@", e);
+        XCTAssertEqualObjects(e[@"skipped"], @(known), @"%@", e);
+        XCTAssertTrue([e[@"ok"] boolValue], @"%@", e);
+    }
+    NSLog(@"SLOTHE_V34R eager pass, refused %@: first start %.1f s (%@); next start %.1f s (%@)", refused, [[first valueForKeyPath:@"@sum.ms"] doubleValue] / 1000,
+          [[first valueForKey:@"ms"] componentsJoinedByString:@"/"], next.eagerCompileMilliseconds / 1000, [[next.eagerCompileLog valueForKey:@"ms"] componentsJoinedByString:@"/"]);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:log2.stringByDeletingLastPathComponent error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:path.stringByDeletingLastPathComponent error:nil];
+}
+#endif
+
+@end
+
+// Opt-in measurement (TEST_RUNNER_SLOTHE_ANE_REFUSALS_BENCH=<file>; run the test host twice, the first time without the
+// file): one start as the input method makes it (startLoading, eager pass), timed until t96 is loaded (requested when
+// the decoder is ready, as a long buffer would), a lazy t64 requested while the pass's first Neural Engine attempt of
+// n32 runs, and the next-token functions.
+@interface V34rANERefusalStartupBench : XCTestCase
+@end
+
+@implementation V34rANERefusalStartupBench
+
+- (void)testOneStartUntilT96AndTheNextTokenFunctionsAreReady
+{
+    NSString *path = NSProcessInfo.processInfo.environment[@"SLOTHE_ANE_REFUSALS_BENCH"];
+    XCTSkipUnless(path.length > 0, @"set TEST_RUNNER_SLOTHE_ANE_REFUSALS_BENCH to a file path");
+    NSDictionary *before = V34rRefusalFile(path);
+    NSString *known = before == nil ? @"-" : [NSString stringWithFormat:@"%@ %@ %@", before[@"os"], before[@"set"], [[before[@"refused"] allKeys] sortedArrayUsingSelector:@selector(compare:)]];
+    BOOL warm = [NSFileManager.defaultManager fileExistsAtPath:path];
+    NSString *log = LazyTempLog();
+    SlothERuntime *runtime = [[SlothERuntime alloc] initWithResourcePath:DecResources() logPath:log];
+    runtime.aneRefusalsPath = path;
+    auto t0 = std::chrono::steady_clock::now();
+    auto since = [t0] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    [runtime startLoading];
+    XCTAssertTrue(WaitUntil(^{ return (BOOL)(runtime.decoderLoaded || runtime.decoderLoadFailed); }, 900));
+    double decoderAt = since();
+    XCTAssertTrue(runtime.decoderLoaded);
+    NSArray *knownAtStart = runtime.aneRefusals.refusedFunctions;
+    [runtime requestDecoderFunctionForTesting:96 next:NO];
+    __block double t96At = -1, t64At = -1, t64AskedAt = -1;
+    __block NSUInteger stepsWhenT64Asked = 0, stepsWhenT64Ready = 0;
+    XCTAssertTrue(WaitUntil(^{
+        double now = since();
+        if (t96At < 0 && [runtime.decoderLoadedLengths containsObject:@96]) {
+            t96At = now;
+        }
+        NSUInteger steps = runtime.eagerCompileLog.count;  // 4 = t32, t64, t96, n16 done: n32 is being tried
+        if (t64AskedAt < 0 && steps >= 4) {
+            t64AskedAt = now;
+            stepsWhenT64Asked = steps;
+            [runtime requestDecoderFunctionForTesting:64 next:NO];
+        }
+        if (t64AskedAt >= 0 && t64At < 0 && [runtime.decoderLoadedLengths containsObject:@64]) {
+            t64At = now;
+            stepsWhenT64Ready = runtime.eagerCompileLog.count;
+        }
+        return (BOOL)(t96At >= 0 && t64At >= 0 && runtime.eagerCompileDone);
+    }, 3600));
+    double eagerAt = since();
+    NSMutableArray *rows = [NSMutableArray array];
+    for (size_t T : { 32, 64, 96 }) {
+        NSArray<NSString *> *row = V34rLoadNext(runtime, log, T, 900);
+        [rows addObject:[NSString stringWithFormat:@"n%zu %@ %@ load %@ ms (%@)", T, row[3], row[4], row[5], row[9]]];
+    }
+    double nextAt = since();
+    NSMutableArray *steps = [NSMutableArray array];
+    for (NSDictionary *e in runtime.eagerCompileLog) {
+        [steps addObject:[NSString stringWithFormat:@"%@ %.0f ms%@%@", e[@"name"], [e[@"ms"] doubleValue], [e[@"ok"] boolValue] ? @"" : @" FAILED",
+                                                    [e[@"knownRefusal"] boolValue] ? @" known_refusal" : [e[@"skipped"] boolValue] ? @" skipped" : @""]];
+    }
+    NSString *(^lazy)(NSInteger) = ^NSString *(NSInteger T) {  // where a lazy t load's time went
+        NSDictionary *d = [runtime lazyLoadSummaryForLength:T];
+        return [NSString stringWithFormat:@"t%ld Core ML load %.0f ms, plan %.0f ms, probe %.2f ms", (long)T, [d[@"loadMs"] doubleValue], [d[@"planMs"] doubleValue], [d[@"probeMs"] doubleValue]];
+    };
+    NSLog(@"SLOTHE_V34R_BENCH %@ start (file %@ before: %@; runtime read %@): decoder ready %.1f s; t96 loaded %.1f s; "
+          @"t64 asked at %.1f s (eager step %lu running) loaded %.1f s later (eager steps done then: %lu); eager pass done %.1f s; "
+          @"n32/n64/n96 ready %.1f s: %@ | lazy: %@, %@ | eager: %@ | refusals now: %@",
+          warm ? @"warm" : @"cold", warm ? @"present" : @"absent", known, [knownAtStart componentsJoinedByString:@","], decoderAt, t96At, t64AskedAt, (unsigned long)stepsWhenT64Asked + 1,
+          t64At - t64AskedAt, (unsigned long)stepsWhenT64Ready, eagerAt, nextAt, [rows componentsJoinedByString:@"; "], lazy(96), lazy(64), [steps componentsJoinedByString:@", "],
+          [runtime.aneRefusals.refusedFunctions componentsJoinedByString:@","]);
+    [NSFileManager.defaultManager removeItemAtPath:log.stringByDeletingLastPathComponent error:nil];
 }
 
 @end

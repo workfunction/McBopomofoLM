@@ -38,6 +38,43 @@ FOUNDATION_EXPORT NSNotificationName const SlothEDiagnosticLogPreferenceDidChang
 @property (readonly, nonatomic, nullable) NSString *error;
 @end
 
+/// v3.4r (§27.6): Neural Engine refusals of the decoder's next-token functions, remembered across restarts. On macOS 26
+/// Core ML refuses n32 / n64 / n96 there (reports/ane26.md) and can take from seconds to minutes to say so, at every
+/// start. A refusal is kept per (OS build, model set id, function); a later start loads that function on the GPU without
+/// trying the Neural Engine. A new OS build or a new model set rechecks: the file only ever holds the entries of the key
+/// that wrote it last, and entries of another key are not read. Sol r58: an entry also expires `lifetimeSeconds` (7 days)
+/// after the refusal, so a transient refusal is not permanent; the runtime then tries the Neural Engine once more (on the
+/// next-token queue, after every t function is ready) and a new refusal starts a new 7 days. Clearing the compile cache
+/// (the markers, the self-repair) deletes the file. Only Core ML returning no model on the Neural Engine is recorded (the
+/// runtime's `onNextANERefusal`), never a probe or input failure.
+/// The file: JSON, ASCII, mode 0600, `~/Library/Caches/<bundle id>/slothe-ane-refusals.json` for the application (next to
+/// the compile cache and its markers), replaced through a temporary file created exclusively without following links
+/// and renamed over it. Read once, when the object is made, opened with O_NOFOLLOW | O_NONBLOCK and used only when fstat
+/// says it is a regular file: a link, a FIFO or another non-regular entry is ignored, and the next write's rename replaces
+/// that entry (a folder there stays). No path, or no OS build or set id = this object only (nothing read or written).
+/// Thread-safe.
+@interface SlothEANERefusals : NSObject
+- (instancetype)initWithPath:(nullable NSString *)path osBuild:(nullable NSString *)osBuild setID:(nullable NSString *)setID NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+@property (readonly, nonatomic, nullable) NSString *path;
+@property (readonly, nonatomic, nullable) NSString *osBuild;
+@property (readonly, nonatomic, nullable) NSString *setID;
+/// "n32" etc.
+- (BOOL)isRefused:(NSString *)function;
+/// Records a refusal and, with a path and a full key, writes the file. YES when it was not known (or had expired).
+- (BOOL)noteRefused:(NSString *)function milliseconds:(double)milliseconds;
+/// The live (not expired) refusals, sorted.
+@property (readonly, nonatomic) NSArray<NSString *> *refusedFunctions;
+/// Forgets every refusal and deletes the file (the entry at the path; a folder stays).
+- (void)forgetAll;
+/// 7 days.
+@property (class, readonly, nonatomic) NSTimeInterval lifetimeSeconds;
+/// sysctl kern.osversion (e.g. 25G342); nil when unknown.
+@property (class, readonly, nonatomic, nullable) NSString *currentOSBuild;
+/// ~/Library/Caches/<bundle id>/slothe-ane-refusals.json; nil without a bundle id.
++ (nullable NSString *)defaultPathForBundleIdentifier:(nullable NSString *)bundleID;
+@end
+
 @interface SlothERuntime : NSObject
 
 /// The process-wide runtime (bundle resources, real latency log). Under
@@ -274,12 +311,32 @@ FOUNDATION_EXPORT NSNotificationName const SlothEDiagnosticLogPreferenceDidChang
 @property (readonly, nonatomic) NSUInteger loadAttemptsForTesting;
 @property (readonly, nonatomic) dispatch_queue_t loadQueueForTesting;
 /// v3.4n eager pass: after a successful start-up load the remaining decoder functions are compiled into the
-/// Neural Engine cache, one at a time and in need order (t32, n16, t64, n32, t96, n64, n96), and released at
-/// once, on the same utility-QoS load queue, so that the lazy loads that follow are cache hits and not a
-/// compile in the middle of typing. A user-triggered lazy load queues behind the function being compiled (at
-/// most one). A flake here never marks a function failed. On for `startLoading` (the input method); tests
-/// set it before `loadSynchronously`. Off for the install's `--compile-now` (it loads every function).
+/// Neural Engine cache, one at a time, and released at once, so that the lazy loads that follow are cache hits and not
+/// a compile in the middle of typing. A flake here never marks a function failed. On for `startLoading` (the input
+/// method); tests set it before `loadSynchronously`. Off for the install's `--compile-now` (it loads every function).
+/// v3.4r (§27.6): the order is every t function first, then the n functions (`eagerCompileOrder`). The t steps and the
+/// lazy t loads run on the utility-QoS load queue; the n steps and the lazy n loads on their own serial queue
+/// (`nextLoadQueueForTesting`), so a slow Neural Engine refusal of an n function never delays a t load. Sol r58: an n
+/// load or n step starts only while the n gate is open: the eager pass's t steps are done (a t whose precompile failed
+/// is then loaded at once, as a lazy load would, so it ends loaded or failed) and no lazy t load is queued or running.
+/// So no n compile ever starts beside a t compile; a t load never waits for an n attempt (one already under way runs
+/// on; by then every t function is compiled, loaded or failed, so the t load is no compile). An n function whose
+/// refusal is remembered (`aneRefusals`) is not compiled (log entry `knownRefusal`).
 @property (assign, nonatomic) BOOL eagerCompileAfterLoad;
+/// t32, t64, t96, n16, n32, n64, n96.
+@property (class, readonly, nonatomic) NSArray<NSString *> *eagerCompileOrder;
+/// v3.4r (§27.6): where this runtime remembers Neural Engine refusals of next-token functions (`SlothEANERefusals`).
+/// The application's default is `+[SlothEANERefusals defaultPathForBundleIdentifier:]`; nil (tests, unless set) = this
+/// runtime only. Set before the first load.
+@property (copy, nonatomic, nullable) NSString *aneRefusalsPath;
+/// Test hooks: the key's OS build (default `SlothEANERefusals.currentOSBuild`) and model set id (default: the bundle
+/// manifest's set id). Set before the first load.
+@property (copy, nonatomic, nullable) NSString *aneRefusalsOSBuildForTesting;
+@property (copy, nonatomic, nullable) NSString *aneRefusalsSetIDForTesting;
+/// The refusals this runtime uses; nil until the decoder's first load began.
+@property (readonly, atomic, nullable) SlothEANERefusals *aneRefusals;
+/// The serial queue of the next-token loads and the eager pass's n steps (tests line blocks up on it).
+@property (readonly, nonatomic) dispatch_queue_t nextLoadQueueForTesting;
 /// The master switch (v3.4n): AI selection turned off suspends the background work that is left: the eager steps
 /// and the delayed probe retry stop before doing any work; turned on again, `startLoading` (or
 /// `resumeBackgroundWork`) goes on with the remaining steps or the pending retry.
@@ -290,7 +347,9 @@ FOUNDATION_EXPORT NSNotificationName const SlothEDiagnosticLogPreferenceDidChang
 - (void)startEagerCompilePassForTesting;
 @property (readonly, nonatomic) BOOL eagerCompileDone;
 @property (readonly, nonatomic) double eagerCompileMilliseconds;
-/// One entry per function in the order tried: @{@"name": @"t32", @"ms": @(..), @"ok": @YES/@NO, @"skipped": @YES/@NO}.
+/// One entry per function in the order tried: @{@"name": @"t32", @"ms": @(..), @"ok": @YES/@NO, @"skipped": @YES/@NO,
+/// @"knownRefusal": @YES/@NO} (skipped = not compiled: a lazy load got there first, or, with knownRefusal, the Neural
+/// Engine refused it before on this OS build and model set).
 @property (readonly, nonatomic) NSArray<NSDictionary<NSString *, id> *> *eagerCompileLog;
 @property (copy, nonatomic, nullable) void (^installProgress)(NSString *line);
 

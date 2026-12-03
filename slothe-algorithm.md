@@ -88,7 +88,8 @@ SlothE 不改 Gramambular2 的資料結構，也不改網格裡的節點。它�
 佇列（`Source/SlothE/SlothERuntime.mm:364`–`:367`）：
 
 - **compute queue**：序列，QoS user-interactive，所有模型呼叫都在這裡。`submitComputeJob` 最多讓一個工作排隊，新的工作取代還沒開始的舊工作（舊工作連同它持有的網格複本一起釋放），正在跑的不受影響（`Source/SlothE/SlothERuntime.mm:536`）。修正選字窗、停頓複查、修正項用 `submitSideComputeJob`，排在後面、不被取代。
-- **load queue**：序列，QoS utility，載入模型、lazy 函式、eager pass。
+- **load queue**：序列，QoS utility，載入模型、t 函式的 lazy 載入、eager pass 的 t 步驟。
+- **next-token load queue**（v3.4r）：序列，QoS utility，n 函式的 lazy 載入、eager pass 的 n 步驟。n 函式在 ANE 上被拒絕可能要等幾分鐘，放在自己的佇列，t 函式的載入就不會排在它後面（見 [lazy 函式與 eager pass](#lazy-函式與-eager-pass)）。
 - **log queue**：診斷記錄。（v3.4q 的改字記錄 `corrections.jsonl` 預設關閉，有自己的序列佇列，見 [DEVELOPMENT.md](DEVELOPMENT.md#改字記錄隱藏設定)。）
 
 ### 世代與過期
@@ -412,7 +413,7 @@ v3.4r（`Source/SlothE/SlothELearnedPicks.{h,mm}`，接點在 `KeyHandler.mm` �
 
 ## 載入與 Neural Engine
 
-兩個模型**只跑在 ANE 上**（compute units = CPU_AND_NE），沒有 CPU 版本（`Source/SlothE/SlothECoreML.h:1`–`:5`）。需要 macOS 15（multifunction 模型）。
+兩個模型**只跑在 ANE 上**（compute units = CPU_AND_NE），沒有 CPU 版本（`Source/SlothE/SlothECoreML.h:1`–`:5`）。需要 macOS 15（multifunction 模型）。唯一的例外是 decoder 的 n 函式（v3.4r）：Core ML 在 ANE 上拒絕載入（`load_error`，macOS 26 上的 n32／n64／n96，見工作區的 `reports/ane26.md`）時，改用 CPU_AND_GPU 載入，延遲探測 ≤ 25 ms 才用；t 函式和 encoder 不會這樣退回。
 
 載入順序（`Source/SlothE/SlothERuntime.mm:852`、`:974`）：準備模型副本 → 處理清快取標記 → 核對 encoder 檔案 → 載入 encoder 全部 5 個函式並檢查放置 → `Engine::load`（詞表、遮罩、異體字表；檢查模型和詞表大小相符；拿 `{1, 1}` 試跑一次，logits 必須都有限）→ 清理舊副本 → 核對 decoder 檔案 → 載入 tokenizer 和 t16 並檢查放置 → 載入字首表（失敗只寫 log，修正選字窗改用 T1 規則）→ 試打分 `"今天"`、`"天氣"`（必須有限且 < 0）→ 開始 eager pass。
 
@@ -453,8 +454,22 @@ Core ML 在 ANE 編譯失敗時會默默改用 CPU，所以載入後逐一檢查
 
 - **啟動時**只載 encoder 全部函式和 decoder 的 t16（`SlothERuntime.mm:660`–`:664`）。`install --compile-now` 和測試會載入全部 t 和 n 函式。
 - **lazy 載入**（`SlothECoreML.mm:364`–`:400`、`:230`–`:262`）：request 需要還沒載入的函式時，這次不決定，並在 load queue 排一個載入。載入前先用 manifest 快照核對 decoder 檔案（`integrity`）；載入後做自己的放置檢查。`plan_failed` 重試一次；失敗的函式在這個 process 裡不再試，那些 request 維持 encoder-only。
-- **eager pass**（v3.4n，`SlothERuntime.mm:1069`–`:1151`）：decoder 載入成功後，依需要的順序 t32、n16、t64、n32、t96、n64、n96 逐一編譯進 ANE 快取，**編完立刻釋放**，不做放置檢查，失敗也不標記失敗。目的是讓之後的 lazy 載入都是快取命中，而不是打字途中才編譯。每一步是 load queue 上獨立的 block，使用者觸發的 lazy 載入最多等一個函式。
-- 「AI 選字」關掉時，eager pass 和延遲的重試都暫停，打開時從停下的地方繼續（`SlothERuntime.mm:1155`–`:1191`）。
+- **eager pass**（v3.4n；v3.4r 改順序和佇列，`SlothERuntime.mm:373`、`:1528`–`:1626`）：decoder 載入成功後，依 t32、t64、t96、n16、n32、n64、n96 的順序逐一編譯進 ANE 快取，**編完立刻釋放**，不做放置檢查，失敗也不標記失敗。目的是讓之後的 lazy 載入都是快取命中，而不是打字途中才編譯。每一步是獨立的 block，前一步做完才排下一步。
+  - **t 全部排在 n 前面**（v3.4r）。舊順序 t32、n16、t64、n32、t96… 在 macOS 26 上讓 t96 排在 n32 的 ANE 嘗試後面，而 Core ML 拒絕 n32 要幾秒到幾分鐘（實測 3.7 s、55 s、105 s，有平行 build 時 27 min）。
+  - **兩個佇列**：t 步驟和 t 的 lazy 載入在 load queue，使用者觸發的 t 載入最多等一個 t 函式編譯。n 步驟和 n 的 lazy 載入在 next-token load queue，所以 n 函式的 ANE 嘗試再久，也不會擋住 t 的載入。n 步驟的開關檢查（暫停、從哪一步繼續）仍在 load queue 上做，只有編譯本身換佇列。
+  - **一次只編一個（n 閘門，Sol r58）**（`SlothERuntime.mm:1062`–`:1141`）：n 的 lazy 載入和 eager pass 的 n 步驟，只有在閘門開著時才開始。閘門開著的條件是：eager pass 的 t 步驟都做完了，沒有排隊中或進行中的 t lazy 載入，而且每個 t 函式都已就緒（已載入、這個 process 已編譯過，或在這個 process 裡已失敗；Sol r59）。不論 eager pass 有沒有開，有 t 還沒就緒時，被擋住的 n 工作會在 load queue 上啟動一串 t 預先編譯（一次一個函式，所以 t 的 lazy 載入最多等一個），全部就緒才放行 n。交進來時檢查一次，在 next-token load queue 上真正開始前再檢查一次；關著就先擱著，閘門一開依序放行（先前擱著的 lazy 載入在前，eager 的 n 步驟在後）。
+    - eager pass 的 t 預先編譯失敗時，馬上替那個 t 排一個 lazy 載入（跟第一次需要它時一樣，結果是載入或在這個 process 裡標成失敗），所以失敗的 t 預先編譯不會讓閘門提早打開。
+    - t 的載入永遠不等閘門。已經開始的 n 嘗試會繼續跑完；那時每個 t 不是已編進快取、已載入，就是已失敗，所以和它重疊的 t 載入不需要編譯。
+    - 結果：n 的編譯絕不會和 t 的編譯同時開始。`install --compile-now` 在啟動時就載入全部 t，所以一開始就全部就緒。
+- **記住 ANE 的拒絕**（v3.4r，`SlothERuntime.h` 的 `SlothEANERefusals`，`SlothERuntime.mm:159`–`:364`、`:1020`、`:2040`；`SlothECoreML.mm:335`、`:540`）：
+  - 記什麼：Core ML 在 ANE 上載入 n 函式時沒有回傳模型（`load_error`），不論是 lazy 載入還是 eager pass 的預先編譯。探測失敗、輸入陣列配置失敗、放置比例不夠、探測太慢都不記。t 函式不會退回 GPU，所以也不記。
+  - key 是（OS build，例如 `25G342`；模型組的 set id，即 bundle manifest 的 sha256 前 16 字元；函式名稱）。檔案只存最後寫入的那個 key 的項目，其他 key 的項目不讀。所以 OS 更新或模型換了，就自動重新試 ANE。
+  - 每一筆記下拒絕的時間，**7 天後過期**（Sol r58）：過期後再試一次 ANE。這一次嘗試和其他 n 載入一樣在 next-token load queue 上、n 閘門開了以後才做，打字不會等它。再被拒絕就重新記 7 天，成功就照常用 ANE。時間比現在晚超過一天（時鐘被調回去）也算過期。
+  - **清編譯快取時一起刪**（Sol r58）：啟動時依標記清快取（安裝標記或自我修復標記），或載入時快取看起來壞掉而清掉，都會刪掉這個檔（還有記憶體裡的項目）。
+  - 檔案：`~/Library/Caches/<bundle id>/slothe-ane-refusals.json`（和編譯快取、清快取標記放在一起），JSON，0600。寫入時暫存檔用 O_EXCL、O_NOFOLLOW 建立，再 rename 蓋過去。啟動時讀一次：用 O_NOFOLLOW、O_NONBLOCK 開檔，fstat 確認是一般檔案才讀，所以路徑上放了 FIFO 也不會卡住 load queue。符號連結、FIFO 或其他不是一般檔案的東西都不讀，下次寫入時會被 rename 蓋掉（只換掉那個項目本身，不跟著連結走）；如果是資料夾就留著不動。測試 runtime 預設沒有路徑，只記在這個 runtime 裡。
+  - 命中時：n 的 lazy 載入直接用 CPU_AND_GPU，不試 ANE；R 行的 fn_ane_pct 寫 `ane=skipped(known_refusal)`（install 的 decoder 行寫 `n32:gpu(ane=skipped(known_refusal);probe=…)`）。eager pass 跳過那一步，記錄裡是 `knownRefusal`，latency log 寫 `# … eager compile n32 skipped: …`。
+  - 同一個 process 裡也有效：eager pass 被拒絕之後，同一個函式的 lazy 載入不會再試一次 ANE。
+- 「AI 選字」關掉時，eager pass 和延遲的重試都暫停，打開時從停下的地方繼續（`SlothERuntime.mm:1628`–`:1676`）。
 
 ### 清快取的標記與自我修復
 
@@ -473,6 +488,7 @@ Core ML 在 ANE 編譯失敗時會默默改用 CPU，所以載入後逐一檢查
 | decoder 不能用 | encoder-only 的 in-walk |
 | 某個 t 函式沒載入或失敗 | 需要它的 request 不決定（encoder-only），其他照常 |
 | n 函式沒有 | 修正選字窗用 T1 規則；修正項等之後重試 |
+| n 函式在 ANE 上被拒絕（`load_error`） | 改用 GPU（探測 ≤ 25 ms 才用）；記住這次拒絕 7 天，同一個 OS build 和模型組在這段時間直接用 GPU |
 | 副本建不起來 | 從 app 裡載入，並要求一次乾淨的重新編譯 |
 | 背景結果 30 ms 內沒到（送出、開窗） | 用畫面上的結果；只有 encoder 階段到了就用它（`partial`） |
 

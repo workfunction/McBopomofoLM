@@ -746,6 +746,28 @@ class SlothEPipelineTests: XCTestCase {
         let rRows = text.split(separator: "\n").filter { $0.hasPrefix("R\t") }.map { $0.split(separator: "\t", omittingEmptySubsequences: false) }
         XCTAssertEqual(rRows.map { String($0[2]) }, ["encoder", "decoder"])
         XCTAssertTrue(rRows.allSatisfy { $0[3] == "ane" && $0[4] == "ok" }, "\(rRows)")
+        // v3.4r: every decoder function placed as the rule says, from the load result (never the OS version): t16-t96
+        // and n16 on the Neural Engine; n32 / n64 / n96 there too, or on the GPU only after a load_error on the Neural
+        // Engine and within the 25 ms probe limit (macOS 26, reports/ane26.md); the R line names the GPU ones.
+        let entries = rRows.count == 2 ? rRows[1][9].split(separator: ",").map(String.init) : []
+        var placement: [String] = []
+        for fn in ["t16", "t32", "t64", "t96", "n16", "n32", "n64", "n96"] {
+            let found = entries.filter { $0.hasPrefix(fn + ":") }
+            XCTAssertEqual(found.count, 1, "\(fn) on the decoder's R line: \(entries)")
+            guard let entry = found.first else { continue }
+            let value = String(entry.dropFirst(fn.count + 1))
+            if let pct = Double(value) {
+                XCTAssertGreaterThanOrEqual(pct, 80, "\(fn) below the placement gate: \(entry)")
+                placement.append("\(fn) ane")
+            } else if ["n32", "n64", "n96"].contains(fn), value.hasPrefix("gpu(ane=load_error:"), value.hasSuffix(")"),
+                      let probe = value.components(separatedBy: ";probe=").last.flatMap({ Double($0.dropLast()) }) {
+                XCTAssertLessThanOrEqual(probe, 25, "\(fn) on the GPU over the probe limit: \(entry)")
+                placement.append("\(fn) \(value)")
+            } else {
+                XCTFail("\(fn) not on the Neural Engine, and not the documented GPU fallback: \(entry)")
+            }
+        }
+        NSLog("SLOTHE_V34R install placement (%@): %@", ProcessInfo.processInfo.operatingSystemVersionString, placement.joined(separator: ", "))
         NSLog("SLOTHE_V2 install path %.1f s:\n%@", seconds, lines.joined(separator: "\n"))
         try? FileManager.default.removeItem(atPath: dir)
     }

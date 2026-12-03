@@ -713,7 +713,11 @@ final class V34nModelTests: XCTestCase {
 
     // The eager pass: every remaining decoder function is compiled into the cache in need order and released at once.
     func testTheEagerPassCompilesAndReleasesEveryRemainingFunctionInNeedOrder() throws {
-        let runtime = makeRuntime()
+        let logDir = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString)
+        let latency = (logDir as NSString).appendingPathComponent("latency.log")
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let runtime = SlothERuntime(resourcePath: slothEResourcePath, logPath: latency)
+        runtime.aneCacheClearMarkerPathForTesting = (NSTemporaryDirectory() as NSString).appendingPathComponent("v34n-no-marker-\(UUID().uuidString)")
         runtime.eagerCompileAfterLoad = true
         XCTAssertTrue(runtime.loadSynchronously())
         try skipIfCoreMLFlaked(runtime)
@@ -721,9 +725,14 @@ final class V34nModelTests: XCTestCase {
         spin(until: { runtime.eagerCompileDone }, timeout: 1200)
         XCTAssertTrue(runtime.eagerCompileDone, "\(runtime.eagerCompileLog)")
         let log = runtime.eagerCompileLog
-        XCTAssertEqual(log.compactMap { $0["name"] as? String }, ["t32", "n16", "t64", "n32", "t96", "n64", "n96"])
+        XCTAssertEqual(log.compactMap { $0["name"] as? String }, ["t32", "t64", "t96", "n16", "n32", "n64", "n96"])
         let failed = log.filter { ($0["ok"] as? Bool) != true }
-        if !failed.isEmpty { throw XCTSkip("Core ML failed to load a function by itself: \(failed)") }
+        // v3.4r: n32 / n64 / n96 may fail the Neural Engine compile (macOS 26, reports/ane26.md) if their load on first
+        // need then runs on the GPU after a load_error there (checked at the end, from the R lines); any other failure is
+        // Core ML failing by itself, as before
+        let gpuAllowed: Set<String> = ["n32", "n64", "n96"]
+        let failedNames = failed.compactMap { $0["name"] as? String }
+        if !failedNames.allSatisfy({ gpuAllowed.contains($0) }) { throw XCTSkip("Core ML failed to load a function by itself: \(failed)") }
         XCTAssertEqual(runtime.decoderLoadedLengths.map { $0.intValue }, [16], "nothing stays resident beyond start-up")
         XCTAssertEqual(runtime.decoderLazyLoadsFailed, 0, "an eager flake never enters failed")
         NSLog("SLOTHE_V34N eager pass (warm cache): %.1f s: %@", runtime.eagerCompileMilliseconds / 1000, log.map { "\($0["name"]!) \(Int(($0["ms"] as? Double) ?? 0)) ms" }.joined(separator: ", "))
@@ -733,6 +742,26 @@ final class V34nModelTests: XCTestCase {
         spin(until: { runtime.decoderLazyLoadsDone + runtime.decoderLazyLoadsFailed >= 1 }, timeout: 600)
         XCTAssertEqual(runtime.decoderLazyLoadsDone, 1)
         XCTAssertTrue(runtime.decoderLoadedLengths.contains(32))
+
+        // v3.4r: each next-token function the pass could not compile runs on the GPU; §27.6: the pass's refusal is remembered,
+        // so its load on first need makes no second Neural Engine attempt
+        func row(_ model: String) -> [String]? {
+            runtime.flushLog()
+            let text = (try? String(contentsOfFile: latency, encoding: .utf8)) ?? ""
+            return text.split(separator: "\n").map { $0.split(separator: "\t", omittingEmptySubsequences: false).map(String.init) }
+                .first { $0.count == 10 && $0[0] == "R" && $0[2] == model }
+        }
+        for name in failedNames {
+            guard let length = Int(name.dropFirst()) else { continue }
+            runtime.requestDecoderFunction(forTesting: length, next: true)
+            spin(until: { row("decoder.\(name)") != nil }, timeout: 600)
+            let r = row("decoder.\(name)")
+            XCTAssertEqual(r?[3], "gpu", "\(name): \(r ?? [])")
+            XCTAssertEqual(r?[4], "ok", "\(name): \(r ?? [])")
+            XCTAssertEqual(r?[9], "ane=skipped(known_refusal)", "\(name): \(r ?? [])")
+            XCTAssertLessThanOrEqual(Double(r?[7] ?? "") ?? .infinity, 25, "\(name): \(r ?? [])")
+        }
+        NSLog("SLOTHE_V34R eager pass: Neural Engine compile failed for %@; each then ran on the GPU", failedNames.isEmpty ? "none" : failedNames.joined(separator: ", "))
     }
 
     // What the pass leaves behind in the process: the footprint after the load, after the pass, and a few seconds later.
@@ -776,7 +805,7 @@ final class V34nModelTests: XCTestCase {
         XCTAssertFalse(runtime.backgroundWorkSuspended)
         spin(until: { runtime.eagerCompileDone }, timeout: 600)
         XCTAssertTrue(runtime.eagerCompileDone)
-        XCTAssertEqual(runtime.eagerCompileLog.compactMap { $0["name"] as? String }, ["t32", "n16", "t64", "n32", "t96", "n64", "n96"], "the remaining four, in order, without repeating one")
+        XCTAssertEqual(runtime.eagerCompileLog.compactMap { $0["name"] as? String }, ["t32", "t64", "t96", "n16", "n32", "n64", "n96"], "the remaining four, in order, without repeating one")
         XCTAssertEqual(started, 7)
     }
 

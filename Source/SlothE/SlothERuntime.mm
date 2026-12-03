@@ -7,6 +7,8 @@
 #include <mach/mach.h>
 #include <stdio.h>
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "SlothECoreML.h"
@@ -18,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -35,12 +38,16 @@ static NSString *const kLatencyLogHeader =
     @"#   decoder = off / none (no node to check) / scored / stale (abandoned, buffer changed) / failed\n"
     @"# R = model runtime after a load attempt (encoder, then decoder):\n"
     @"#   R time model runtime reason load_ms plan_ane_pct probe_ms plan_ms fn_ane_pct\n"
-    @"#   runtime = ane / none; reason = ok / integrity / missing / load_error / not_on_ane / probe_slow / plan_failed /\n"
+    @"#   runtime = ane / gpu / none; reason = ok / integrity / missing / load_error / not_on_ane / probe_slow / plan_failed /\n"
     @"#   macos / vocab / probe_failed / no_encoder; load_ms includes the ANE compile when its cache is cold;\n"
     @"#   plan_ane_pct = lowest share of estimated cost on the Neural Engine over the model's functions (MLComputePlan);\n"
     @"#   gate: encoder >= 99, decoder >= 80 per function; fn_ane_pct = each function's share, e.g. L8:100.0,L16:100.0\n"
     @"#   model decoder.t32 / .t64 / .t96 = a decoder function loaded on first need (v2.1);\n"
-    @"#   decoder.n16 ... n96 = a next-token function for the correction window (v3.1b, on the first illegal reading)\n"
+    @"#   decoder.n16 ... n96 = a next-token function for the correction window (v3.1b, on the first illegal reading);\n"
+    @"#   runtime gpu + ane=load_error:<ms> in fn_ane_pct = its Neural Engine compile failed after <ms> (macOS 26) and it\n"
+    @"#   runs on the GPU (load_ms covers both attempts); on the install's decoder line, e.g. n32:gpu(ane=load_error:812;probe=4.44)\n"
+    @"#   ane=skipped(known_refusal) = the Neural Engine refused it before on this macOS build and model set\n"
+    @"#   (slothe-ane-refusals.json in the app's Caches folder): it went to the GPU without a Neural Engine attempt\n"
     @"# P = prewarm: first key of a new buffer after the models idled > 1 s; one dummy call on each model:\n"
     @"#   P time idle_ms enc_ms dec_ms\n"
     @"# C = a new buffer started (v3.1a carried context; no text): C time ctx_len reset sr client pass\n"
@@ -121,6 +128,252 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
 @synthesize error = _error;
 @end
 
+// ---------------------------------------------------------------- v3.4r (§27.6): remembered Neural Engine refusals
+
+static const off_t kMaxANERefusalsFileBytes = 64 * 1024;
+static NSString *const kANERefusalsFileName = @"slothe-ane-refusals.json";
+
+static NSString *OrUnknown(NSString *_Nullable s)
+{
+    return s != nil ? s : @"?";
+}
+
+// "n32" and the like: what a key may name (the file is read back only through this).
+static BOOL IsNextFunctionName(id name)
+{
+    if (![name isKindOfClass:[NSString class]]) {
+        return NO;
+    }
+    NSString *s = name;
+    if (s.length < 2 || s.length > 4 || [s characterAtIndex:0] != 'n') {
+        return NO;
+    }
+    for (NSUInteger k = 1; k < s.length; ++k) {
+        unichar c = [s characterAtIndex:k];
+        if (c < '0' || c > '9') {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+@implementation SlothEANERefusals {
+    NSString *_path;
+    NSString *_osBuild;
+    NSString *_setID;
+    // function -> @{@"ms": refusal ms, @"at": seconds since 1970 when it was refused}; under @synchronized(self)
+    NSMutableDictionary<NSString *, NSDictionary *> *_refused;
+    NSTimeInterval _lifetime;
+}
+
+- (instancetype)initWithPath:(nullable NSString *)path osBuild:(nullable NSString *)osBuild setID:(nullable NSString *)setID
+{
+    self = [super init];
+    if (self) {
+        _path = path.length > 0 ? [path copy] : nil;
+        _osBuild = osBuild.length > 0 ? [osBuild copy] : nil;
+        _setID = setID.length > 0 ? [setID copy] : nil;
+        _refused = [NSMutableDictionary dictionary];
+        _lifetime = SlothEANERefusals.lifetimeSeconds;
+        if ([self _persistent]) {
+            [self _read];
+        }
+    }
+    return self;
+}
+
+- (nullable NSString *)path { return _path; }
+- (nullable NSString *)osBuild { return _osBuild; }
+- (nullable NSString *)setID { return _setID; }
+
++ (NSTimeInterval)lifetimeSeconds
+{
+    return 7 * 24 * 3600;
+}
+
+- (BOOL)_persistent
+{
+    return _path != nil && _osBuild != nil && _setID != nil;
+}
+
++ (nullable NSString *)currentOSBuild
+{
+    char buffer[64] = {0};
+    size_t size = sizeof(buffer) - 1;
+    if (sysctlbyname("kern.osversion", buffer, &size, NULL, 0) != 0 || buffer[0] == 0) {
+        return nil;
+    }
+    return @(buffer);
+}
+
++ (nullable NSString *)defaultPathForBundleIdentifier:(nullable NSString *)bundleID
+{
+    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (bundleID.length == 0 || caches == nil) {
+        return nil;
+    }
+    return [[caches stringByAppendingPathComponent:bundleID] stringByAppendingPathComponent:kANERefusalsFileName];
+}
+
+// Sol r58: an entry counts for `_lifetime` (7 days) after the refusal; then the Neural Engine is tried once more. A time
+// more than a day ahead of the clock (the clock was set back) counts as expired too.
+- (BOOL)_live:(NSDictionary *)entry now:(NSTimeInterval)now
+{
+    double at = [entry[@"at"] doubleValue];
+    return entry != nil && at > 0 && now - at < _lifetime && at - now < 24 * 3600;
+}
+
+- (BOOL)isRefused:(NSString *)function
+{
+    @synchronized(self) {
+        return [self _live:_refused[function] now:NSDate.date.timeIntervalSince1970];
+    }
+}
+
+- (NSArray<NSString *> *)refusedFunctions
+{
+    @synchronized(self) {
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSString *name in _refused) {
+            if ([self _live:_refused[name] now:now]) {
+                [names addObject:name];
+            }
+        }
+        return [names sortedArrayUsingSelector:@selector(compare:)];
+    }
+}
+
+- (BOOL)noteRefused:(NSString *)function milliseconds:(double)milliseconds
+{
+    if (!IsNextFunctionName(function)) {
+        return NO;
+    }
+    @synchronized(self) {
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        if ([self _live:_refused[function] now:now]) {
+            return NO;
+        }
+        _refused[function] = @{ @"ms" : @(std::isfinite(milliseconds) ? std::llround(std::max(0.0, milliseconds)) : 0), @"at" : @(std::llround(now)) };
+        if ([self _persistent]) {
+            [self _write];  // a few hundred bytes, on the caller's background queue
+        }
+        return YES;
+    }
+}
+
+- (void)forgetAll
+{
+    @synchronized(self) {
+        [_refused removeAllObjects];
+        if (_path != nil) {
+            unlink(_path.fileSystemRepresentation);  // the entry itself (a link is not followed); a folder stays
+        }
+    }
+}
+
+/// Only a regular file, not followed through a link, whose key is this object's. Anything else counts as empty. Sol r58:
+/// opened non-blocking, so a FIFO (or a device) at the path cannot hold the load queue; fstat then rejects it.
+- (void)_read
+{
+    int fd = open(_path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > kMaxANERefusalsFileBytes) {
+        close(fd);
+        return;
+    }
+    NSMutableData *data = [NSMutableData dataWithLength:static_cast<NSUInteger>(st.st_size)];
+    size_t got = 0;
+    while (got < data.length) {
+        ssize_t n = read(fd, static_cast<char *>(data.mutableBytes) + got, data.length - got);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        got += static_cast<size_t>(n);
+    }
+    close(fd);
+    NSDictionary *root = got == data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![root isKindOfClass:[NSDictionary class]] || ![root[@"v"] isEqual:@1] || ![root[@"os"] isEqual:_osBuild] || ![root[@"set"] isEqual:_setID]) {
+        return;  // another OS build or model set (or not ours): recheck
+    }
+    NSDictionary *refused = root[@"refused"];
+    if (![refused isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    for (id name in refused) {
+        NSDictionary *entry = refused[name];
+        if (IsNextFunctionName(name) && [entry isKindOfClass:[NSDictionary class]] && [entry[@"ms"] isKindOfClass:[NSNumber class]] &&
+            [entry[@"at"] isKindOfClass:[NSNumber class]]) {
+            _refused[name] = @{ @"ms" : entry[@"ms"], @"at" : entry[@"at"] };
+        }
+    }
+}
+
+/// The whole file, this key's live entries only, through a temporary file made here (unique name, exclusive, no link
+/// followed, 0600) renamed over the path. Sol r58: a FIFO, a link or another non-regular entry at the path is replaced
+/// by the rename (the entry itself; nothing is followed); a folder there makes the rename fail and stays.
+- (void)_write
+{
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSMutableDictionary *refused = [NSMutableDictionary dictionary];
+    for (NSString *name in _refused) {
+        if ([self _live:_refused[name] now:now]) {
+            refused[name] = _refused[name];
+        }
+    }
+    NSDictionary *root = @{ @"v" : @1, @"os" : _osBuild, @"set" : _setID, @"refused" : refused };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:root options:NSJSONWritingSortedKeys error:nil];
+    if (data == nil) {
+        return;
+    }
+    NSString *dir = _path.stringByDeletingLastPathComponent;
+    if (![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions : @(0700)} error:nil]) {
+        return;
+    }
+    NSString *temporary = [_path stringByAppendingFormat:@".tmp-%d-%08x", getpid(), arc4random()];
+    int fd = open(temporary.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return;
+    }
+    BOOL ok = fchmod(fd, 0600) == 0;
+    const char *bytes = static_cast<const char *>(data.bytes);
+    size_t left = data.length;
+    while (ok && left > 0) {
+        ssize_t n = write(fd, bytes, left);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = NO;
+            break;
+        }
+        bytes += n;
+        left -= static_cast<size_t>(n);
+    }
+    close(fd);
+    if (!ok || rename(temporary.fileSystemRepresentation, _path.fileSystemRepresentation) != 0) {
+        unlink(temporary.fileSystemRepresentation);
+    }
+}
+
+@end
+
+// v3.4r (§27.6): every t function first, then the n functions. Each step is its own block, queued only after the
+// previous one finished: the t steps on the load queue (a lazy t load waits for at most the one being compiled), the
+// n steps on the next-token queue (a slow Neural Engine refusal there holds up no t load).
+struct EagerStep {
+    bool next;
+    size_t length;
+};
+static const EagerStep kEagerOrder[] = { { false, 32 }, { false, 64 }, { false, 96 }, { true, 16 }, { true, 32 }, { true, 64 }, { true, 96 } };
+static const size_t kEagerStepCount = sizeof(kEagerOrder) / sizeof(kEagerOrder[0]);
+
 @implementation SlothERuntime {
     std::shared_ptr<McBopomofoSlothE::Engine> _engine;
     std::shared_ptr<McBopomofoSlothE::Decoder> _decoder;
@@ -182,6 +435,17 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
     std::mutex _lazyMutex;
     std::map<size_t, McBopomofoSlothE::CoreMLLoadInfo> _lazyInfo;
     dispatch_queue_t _loadQueue;
+    // v3.4r (§27.6): the next-token loads and the eager pass's n steps run on their own serial queue, and start only
+    // while the n gate is open (Sol r58): the eager pass's t steps are not pending and no lazy t load is queued or
+    // running. Work that finds it closed waits in _heldNextLoads.
+    dispatch_queue_t _nextLoadQueue;
+    std::mutex _nextGateMutex;
+    bool _eagerTStepsPending;                             // under _nextGateMutex
+    NSUInteger _tLoadsInFlight;                           // under _nextGateMutex: lazy t loads and t compile chains
+    std::set<size_t> _tReady;                             // under _nextGateMutex (Sol r59): t loaded, compiled here, or failed
+    bool _tReadyChainRunning;                             // under _nextGateMutex
+    NSMutableArray<dispatch_block_t> *_heldNextLoads;     // under _nextGateMutex
+    SlothEANERefusals *_aneRefusals;                      // made on the load queue before the decoder's first load
     dispatch_queue_t _logQueue;
     NSFileHandle *_logHandle;              // log queue only
     // v3.3h: bit 0 = the log is ON; the upper bits count the OFF / ON transitions (a logging-session id).
@@ -243,6 +507,9 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
 @synthesize fallbackPublishHookForTesting = _fallbackPublishHookForTesting;
 @synthesize eagerStepHookForTesting = _eagerStepHookForTesting;
 @synthesize lazyCPUOnlyForTesting = _lazyCPUOnlyForTesting;
+@synthesize aneRefusalsPath = _aneRefusalsPath;
+@synthesize aneRefusalsOSBuildForTesting = _aneRefusalsOSBuildForTesting;
+@synthesize aneRefusalsSetIDForTesting = _aneRefusalsSetIDForTesting;
 @synthesize minEncoderANECostPercent = _minEncoderANECostPercent;
 @synthesize minDecoderANECostPercent = _minDecoderANECostPercent;
 @synthesize appliedCount = _appliedCount;
@@ -303,6 +570,9 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
         if (logPath != nil) {
             _correctionLog.path = [SlothERuntime correctionLogPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
             _learnedPicks.path = [SlothERuntime learnedPicksPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
+        }
+        if (![SlothERuntime runningUnderXCTest]) {  // v3.4r (§27.6); a test host sets its own path
+            _aneRefusalsPath = [SlothEANERefusals defaultPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
         }
         _logState.store(logPath != nil && [SlothERuntime diagnosticLogPreference] ? 1 : 0);
         __weak SlothERuntime *weakSelf = self;
@@ -370,6 +640,11 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
         _decoderFailedFlag.store(false);
         _e2e = [NSMutableArray array];
         _loadQueue = dispatch_queue_create("org.openvanilla.McBopomofoLM.slothe.load", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        _nextLoadQueue = dispatch_queue_create("org.openvanilla.McBopomofoLM.slothe.load.next", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        _eagerTStepsPending = false;
+        _tLoadsInFlight = 0;
+        _tReadyChainRunning = false;
+        _heldNextLoads = [NSMutableArray array];
         _logQueue = dispatch_queue_create("org.openvanilla.McBopomofoLM.slothe.log", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         dispatch_queue_set_specific(_logQueue, kLogQueueSpecificKey, (void *)kLogQueueSpecificKey, NULL);
         _computeQueue = dispatch_queue_create("org.openvanilla.McBopomofoLM.slothe.compute", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
@@ -683,16 +958,49 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
                 return;
             }
             ++strongSelf->_lazyLoadsRequested;
+            [strongSelf _noteTLoadQueued];  // Sol r58: the n gate stays shut until this load is loaded or failed
             dispatch_async(queue, ^{
+                work();
+                [strongSelf _noteTLoadFinished];
+            });
+        };
+        // v3.4r (§27.6): next-token loads on their own queue (held while the eager pass's t steps are pending), and the
+        // Neural Engine refusals remembered across restarts
+        options.runLaterNext = [weakSelf](std::function<void()> work) {
+            SlothERuntime *strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            ++strongSelf->_lazyLoadsRequested;
+            [strongSelf _runNextLoad:^{
                 (void)strongSelf;
                 work();
-            });
+            }];
+        };
+        SlothEANERefusals *refusals = [self _ensureANERefusals];
+        options.nextANEKnownRefusal = [refusals](size_t length) {
+            return (bool)[refusals isRefused:[NSString stringWithFormat:@"n%zu", length]];
+        };
+        options.onNextANERefusal = [weakSelf, refusals](size_t length, double ms, const std::string &detail) {
+            NSString *name = [NSString stringWithFormat:@"n%zu", length];
+            if ([refusals noteRefused:name milliseconds:ms]) {
+                [weakSelf _appendLogLine:[NSString stringWithFormat:@"# %@ decoder %@: the Neural Engine refused it after %.0f ms; remembered for %@ / model set %@%@\n", [NSDate date], name, ms,
+                                                                    OrUnknown(refusals.osBuild), OrUnknown(refusals.setID), refusals.path != nil ? @" (later starts load it on the GPU at once)" : @" (this process only)"]];
+                NSLog(@"McBopomofoLM: SlothE next-token function %@: the Neural Engine refused it after %.0f ms (%s); remembered for %@ / model set %@", name, ms, detail.c_str(), OrUnknown(refusals.osBuild), OrUnknown(refusals.setID));
+            }
         };
         options.onLazyLoad = [weakSelf](size_t length, const McBopomofoSlothE::CoreMLLoadInfo &info) {
             [weakSelf _noteLazyLoad:length info:info];
         };
         options.onLazyNextLoad = [weakSelf](size_t length, const McBopomofoSlothE::CoreMLLoadInfo &info) {
             [weakSelf _logRuntime:[NSString stringWithFormat:@"decoder.n%zu", length] info:info reason:@(info.reason.c_str())];
+            if (info.aneSkippedKnownRefusal) {
+                NSLog(@"McBopomofoLM: SlothE next-token function n%zu: no Neural Engine attempt (refused there before on this OS build and model set); %s", length,
+                      info.ok ? "it runs on the GPU" : "the GPU did not work either");
+            } else if (!info.aneFailure.empty()) {  // v3.4r: Core ML's own words for the failed Neural Engine compile (not in the R line)
+                NSLog(@"McBopomofoLM: SlothE next-token function n%zu: the Neural Engine load failed after %.0f ms (%s: %s); %s", length,
+                      info.aneFailureMs, info.aneFailure.c_str(), info.aneFailureDetail.c_str(), info.ok ? "it runs on the GPU" : "the GPU did not work either");
+            }
             if (!info.ok) {
                 NSLog(@"McBopomofoLM: SlothE next-token function n%zu not used until the input method restarts (%s: %s); the correction window uses the T1 rule", length, info.reason.c_str(), info.detail.c_str());
             }
@@ -712,9 +1020,211 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
     return options;
 }
 
+// v3.4r (§27.6): load queue, once, before the decoder's first load (the bundle manifest's set id is known by then).
+- (SlothEANERefusals *)_ensureANERefusals
+{
+    @synchronized(self) {
+        if (_aneRefusals == nil) {
+            NSString *setID = _aneRefusalsSetIDForTesting;
+            if (setID == nil && _manifest != nullptr && !_manifest->setId.empty()) {
+                setID = @(_manifest->setId.c_str());
+            }
+            NSString *osBuild = _aneRefusalsOSBuildForTesting != nil ? _aneRefusalsOSBuildForTesting : SlothEANERefusals.currentOSBuild;
+            _aneRefusals = [[SlothEANERefusals alloc] initWithPath:_aneRefusalsPath osBuild:osBuild setID:setID];
+        }
+        return _aneRefusals;
+    }
+}
+
+- (nullable SlothEANERefusals *)aneRefusals
+{
+    @synchronized(self) {
+        return _aneRefusals;
+    }
+}
+
+- (dispatch_queue_t)nextLoadQueueForTesting
+{
+    return _nextLoadQueue;
+}
+
++ (NSArray<NSString *> *)eagerCompileOrder
+{
+    NSMutableArray *names = [NSMutableArray array];
+    for (const EagerStep &step : kEagerOrder) {
+        [names addObject:[NSString stringWithFormat:@"%c%zu", step.next ? 'n' : 't', step.length]];
+    }
+    return names;
+}
+
+// v3.4r (§27.6), Sol r58: the n gate. Every next-token load and every n step of the eager pass starts only while it is
+// open: the eager pass's t steps are done (a t whose precompile failed was then queued for loading, so it ends loaded or
+// failed) and no lazy t load is queued or running. It is checked when the work is handed in and again when it starts on
+// the next-token queue, so an n Neural Engine attempt never starts while a t load is pending. A t load never waits for
+// the gate (an n attempt already under way runs on: by then every t function is compiled, loaded or failed, so that t
+// load makes no compile).
+// Sol r59: and, whether the eager pass runs or not, every t function is ready (loaded, compiled by this process, or
+// failed for it). A t that is not is compiled first by a short chain on the load queue (one function per block, so a
+// lazy t load waits for at most one), started by the n work that finds the gate shut.
+- (BOOL)_allTReadyLocked
+{
+    for (const EagerStep &step : kEagerOrder) {
+        if (!step.next && _tReady.count(step.length) == 0) {
+            return NO;
+        }
+    }
+    return _tReady.count(16) > 0;
+}
+
+- (BOOL)_nextGateOpenLocked
+{
+    return !_eagerTStepsPending && _tLoadsInFlight == 0 && [self _allTReadyLocked];
+}
+
+- (void)_noteTReady:(size_t)length
+{
+    std::lock_guard<std::mutex> lock(_nextGateMutex);
+    _tReady.insert(length);
+}
+
+- (void)_runNextLoad:(dispatch_block_t)block
+{
+    {
+        std::lock_guard<std::mutex> lock(_nextGateMutex);
+        if (![self _nextGateOpenLocked]) {
+            [_heldNextLoads addObject:block];
+            [self _startTReadyChainLocked];
+            return;
+        }
+    }
+    [self _dispatchNextLoad:block];
+}
+
+// Under _nextGateMutex. Not while the eager pass owns the t steps, nor while AI selection is off (resume starts it).
+- (void)_startTReadyChainLocked
+{
+    if (_eagerTStepsPending || _tReadyChainRunning || [self _allTReadyLocked] || _suspended.load() || _decoder == nullptr) {
+        return;
+    }
+    _tReadyChainRunning = true;
+    ++_tLoadsInFlight;
+    std::shared_ptr<McBopomofoSlothE::Decoder> decoder = _decoder;
+    __weak SlothERuntime *weakSelf = self;
+    dispatch_async(_loadQueue, ^{
+        [weakSelf _tReadyChainStep:0 decoder:decoder];
+    });
+}
+
+// Load queue: compile t{T} like an eager t step (a failure queues its lazy load, which ends loaded or failed).
+- (void)_tReadyChainStep:(size_t)index decoder:(std::shared_ptr<McBopomofoSlothE::Decoder>)decoder
+{
+    while (index < kEagerStepCount && kEagerOrder[index].next) {
+        ++index;
+    }
+    if (index >= kEagerStepCount) {
+        {
+            std::lock_guard<std::mutex> lock(_nextGateMutex);
+            _tReadyChainRunning = false;
+            --_tLoadsInFlight;
+        }
+        [self _openNextGateIfReady];
+        return;
+    }
+    const size_t T = kEagerOrder[index].length;
+    BOOL ready = NO;
+    {
+        std::lock_guard<std::mutex> lock(_nextGateMutex);
+        ready = _tReady.count(T) > 0;
+    }
+    if (!ready && decoder->isFunctionLoaded(false, T)) {
+        [self _noteTReady:T];
+    } else if (!ready) {
+        std::string detail;
+        auto t0 = std::chrono::steady_clock::now();
+        BOOL ok = decoder->precompileFunction(false, T, &detail);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        [self _appendLogLine:[NSString stringWithFormat:@"# %@ compile t%zu before a next-token load: %.0f ms %@\n", [NSDate date], T, ms, ok ? @"ok" : [NSString stringWithFormat:@"failed (%s)", detail.c_str()]]];
+        if (ok) {
+            [self _noteTReady:T];
+        } else {
+            decoder->requestFunction(false, T);  // loaded or failed by the lazy path, which holds the gate meanwhile
+        }
+    }
+    __weak SlothERuntime *weakSelf = self;
+    dispatch_async(_loadQueue, ^{
+        [weakSelf _tReadyChainStep:index + 1 decoder:decoder];
+    });
+}
+
+- (void)_dispatchNextLoad:(dispatch_block_t)block
+{
+    __weak SlothERuntime *weakSelf = self;
+    dispatch_async(_nextLoadQueue, ^{
+        SlothERuntime *strongSelf = weakSelf;
+        if (strongSelf != nil) {
+            std::lock_guard<std::mutex> lock(strongSelf->_nextGateMutex);
+            if (![strongSelf _nextGateOpenLocked]) {
+                [strongSelf->_heldNextLoads addObject:block];  // a t load came in meanwhile: wait for it
+                [strongSelf _startTReadyChainLocked];
+                return;
+            }
+        }
+        block();
+    });
+}
+
+- (void)_openNextGateIfReady
+{
+    NSArray<dispatch_block_t> *held = nil;
+    {
+        std::lock_guard<std::mutex> lock(_nextGateMutex);
+        if (![self _nextGateOpenLocked] || _heldNextLoads.count == 0) {
+            return;
+        }
+        held = [_heldNextLoads copy];
+        [_heldNextLoads removeAllObjects];
+    }
+    for (dispatch_block_t block in held) {
+        [self _dispatchNextLoad:block];  // in the order they came, the lazy loads before the eager pass's next n step
+    }
+}
+
+- (void)_holdNextLoads
+{
+    std::lock_guard<std::mutex> lock(_nextGateMutex);
+    _eagerTStepsPending = true;
+}
+
+- (void)_releaseNextLoads
+{
+    {
+        std::lock_guard<std::mutex> lock(_nextGateMutex);
+        _eagerTStepsPending = false;
+    }
+    [self _openNextGateIfReady];
+}
+
+- (void)_noteTLoadQueued
+{
+    std::lock_guard<std::mutex> lock(_nextGateMutex);
+    ++_tLoadsInFlight;
+}
+
+- (void)_noteTLoadFinished
+{
+    {
+        std::lock_guard<std::mutex> lock(_nextGateMutex);
+        if (_tLoadsInFlight > 0) {
+            --_tLoadsInFlight;
+        }
+    }
+    [self _openNextGateIfReady];
+}
+
 // A decoder function loaded on first need (background load queue).
 - (void)_noteLazyLoad:(size_t)length info:(const McBopomofoSlothE::CoreMLLoadInfo &)info
 {
+    [self _noteTReady:length];  // Sol r59: loaded or failed for this process: no later compile
     NSString *reason = @(info.reason.c_str());
     if (info.ok) {
         _lazyLoadsDone.fetch_add(1);
@@ -798,7 +1308,17 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
     for (const auto &[fn, p] : info.functionANEPercent) {
         [fns addObject:[NSString stringWithFormat:@"%s:%.1f", fn.c_str(), p]];
     }
-    return [NSString stringWithFormat:@"\t%@\t%@\t%@\t%.0f\t%@\t%@\t%@\t%@\n", model, [reason isEqualToString:@"ok"] ? @"ane" : @"none", reason, info.loadMs, pct, probe, plan, [fns componentsJoinedByString:@","]];
+    for (const auto &entry : info.nextNotOnANE) {
+        [fns addObject:@(entry.c_str())];  // v3.4r, install: e.g. n32:gpu(ane=load_error:812;probe=4.44)
+    }
+    if (info.aneSkippedKnownRefusal) {
+        [fns addObject:@"ane=skipped(known_refusal)"];  // v3.4r (§27.6): refused before on this OS build and model set
+    } else if (!info.aneFailure.empty()) {
+        // v3.4r: the GPU fallback was tried; the failed Neural Engine attempt and how long it took (Sol r56)
+        [fns addObject:[NSString stringWithFormat:@"ane=%s:%.0f", info.aneFailure.c_str(), info.aneFailureMs]];
+    }
+    NSString *runtime = ![reason isEqualToString:@"ok"] ? @"none" : info.unit.empty() ? @"ane" : @(info.unit.c_str());
+    return [NSString stringWithFormat:@"\t%@\t%@\t%@\t%.0f\t%@\t%@\t%@\t%@\n", model, runtime, reason, info.loadMs, pct, probe, plan, [fns componentsJoinedByString:@","]];
 }
 
 - (void)_logRuntime:(NSString *)model info:(const McBopomofoSlothE::CoreMLLoadInfo &)info reason:(NSString *)reason
@@ -1060,9 +1580,17 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
     double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     [self _logRuntime:@"decoder" info:_decInfo reason:reason];
     if (ok) {
+        if (_eagerCompileAfterLoad && !_loadAllDecoderFunctions) {
+            [self _holdNextLoads];  // §27.6: before the decoder can take a request; the pass's first n step releases it
+        }
         _decoderLoadMs = elapsed;
         _decoder = std::move(decoder);
         _decoderLoadReason = @"ok";
+        for (size_t T : { 16, 32, 64, 96 }) {
+            if (_decoder->isFunctionLoaded(false, T)) {
+                [self _noteTReady:T];  // Sol r59: t16 (install: every t)
+            }
+        }
         _decoderLoadedFlag.store(true, std::memory_order_release);
         [self _progress:[NSString stringWithFormat:@"  decoder ON the Neural Engine: loaded in %.1f s", elapsed / 1000.0]];
         [self _startEagerCompilePass];
@@ -1078,20 +1606,18 @@ static std::atomic<bool> gAnyModelLoadStarted { false };
 
 // ---------------------------------------------------------------- v3.4n: the eager compile pass
 
-// Need order: the functions the typing reaches first. Every step is its own block on the load queue, queued only
-// after the previous one finished, so a lazy load requested by the user's typing in between waits for at most
-// the one function being compiled.
-struct EagerStep {
-    bool next;
-    size_t length;
-};
-static const EagerStep kEagerOrder[] = { { false, 32 }, { true, 16 }, { false, 64 }, { true, 32 }, { false, 96 }, { true, 64 }, { true, 96 } };
-
+// Need order (v3.4r §27.6: every t function before any n function, kEagerOrder above). Every step is its own block,
+// queued only after the previous one finished. A t step runs on the load queue, so a lazy t load requested by the
+// typing in between waits for at most the one t function being compiled. An n step is checked on the load queue (the
+// switch, the resume index) and runs on the next-token queue, so its Neural Engine attempt, which Core ML can take
+// minutes to refuse (macOS 26), never holds up a t load; the first n step also releases the lazy next-token loads that
+// waited for the t steps.
 - (void)_startEagerCompilePass
 {
     if (!_eagerCompileAfterLoad || _loadAllDecoderFunctions || _decoder == nullptr) {
         return;
     }
+    [self _holdNextLoads];  // (already held when the decoder load started the pass)
     _eagerMicroseconds.store(0);
     _eagerDone.store(false);
     if (_suspended.load()) {
@@ -1105,7 +1631,8 @@ static const EagerStep kEagerOrder[] = { { false, 32 }, { true, 16 }, { false, 6
 // switch is on again (resumeBackgroundWork) the pass goes on from there.
 - (void)_eagerCompileStep:(NSUInteger)index decoder:(std::shared_ptr<McBopomofoSlothE::Decoder>)decoder
 {
-    if (index >= sizeof(kEagerOrder) / sizeof(kEagerOrder[0])) {
+    if (index >= kEagerStepCount) {
+        [self _releaseNextLoads];  // (a pass without n steps)
         _eagerDone.store(true, std::memory_order_release);
         [self _appendLogLine:[NSString stringWithFormat:@"# %@ eager compile pass finished in %.1f s\n", [NSDate date], _eagerMicroseconds.load() / 1e6]];
         return;
@@ -1127,6 +1654,7 @@ static const EagerStep kEagerOrder[] = { { false, 32 }, { true, 16 }, { false, 6
         // that finds the switch on again is the pass's only live block (the resume block ran first and found nothing
         // parked, or runs after it and will find nothing): ending it would lose the pass, so it goes on. The
         // generation therefore needs no check here; the retry and resume blocks, which can be doubled, have one.
+        // §27.6: this check stays on the load queue for the n steps too, so the resume index has one queue.
         if (strongSelf->_eagerResumeIndex == static_cast<NSInteger>(index)) {
             strongSelf->_eagerResumeIndex = -1;
         }
@@ -1134,30 +1662,57 @@ static const EagerStep kEagerOrder[] = { { false, 32 }, { true, 16 }, { false, 6
         if (hook != nil) {
             hook();
         }
-        const EagerStep step = kEagerOrder[index];
-        NSString *name = [NSString stringWithFormat:@"%c%zu", step.next ? 'n' : 't', step.length];
-        BOOL skipped = decoder->isFunctionLoaded(step.next, step.length);  // a lazy load got there first
-        BOOL ok = YES;
-        double ms = 0;
-        std::string detail;
-        if (!skipped) {
-            auto t0 = std::chrono::steady_clock::now();
-            ok = decoder->precompileFunction(step.next, step.length, &detail);
-            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            strongSelf->_eagerMicroseconds.fetch_add(static_cast<uint64_t>(ms * 1000.0));
+        if (!kEagerOrder[index].next) {
+            [strongSelf _runEagerStep:index decoder:decoder];
+            return;
         }
-        {
-            std::lock_guard<std::mutex> lock(strongSelf->_lazyMutex);
-            [strongSelf->_eagerLog addObject:@{ @"name" : name, @"ms" : @(ms), @"ok" : @(ok), @"skipped" : @(skipped) }];
-        }
-        if (!skipped) {
-            [strongSelf _appendLogLine:[NSString stringWithFormat:@"# %@ eager compile %@ %.0f ms %@\n", [NSDate date], name, ms, ok ? @"ok" : [NSString stringWithFormat:@"failed (%s)", detail.c_str()]]];
-            if (!ok) {
-                NSLog(@"McBopomofoLM: SlothE eager compile of decoder %@ failed (%s); it loads on first need", name, detail.c_str());
-            }
-        }
-        [strongSelf _eagerCompileStep:index + 1 decoder:decoder];
+        [strongSelf _releaseNextLoads];  // the t steps are done: the held lazy next-token loads go first, then this step
+        [strongSelf _runNextLoad:^{
+            [weakSelf _runEagerStep:index decoder:decoder];
+        }];
     });
+}
+
+// The work of one step (t: load queue; n: next-token queue), then the next step.
+- (void)_runEagerStep:(NSUInteger)index decoder:(std::shared_ptr<McBopomofoSlothE::Decoder>)decoder
+{
+    const EagerStep step = kEagerOrder[index];
+    NSString *name = [NSString stringWithFormat:@"%c%zu", step.next ? 'n' : 't', step.length];
+    BOOL skipped = decoder->isFunctionLoaded(step.next, step.length);  // a lazy load got there first
+    // §27.6: refused before on this OS build and model set: its lazy load goes to the GPU, nothing to compile here
+    BOOL knownRefusal = !skipped && step.next && !_lazyCPUOnlyForTesting && [[self _ensureANERefusals] isRefused:name];
+    BOOL ok = YES;
+    double ms = 0;
+    std::string detail;
+    if (!skipped && !knownRefusal) {
+        auto t0 = std::chrono::steady_clock::now();
+        ok = decoder->precompileFunction(step.next, step.length, &detail);
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        _eagerMicroseconds.fetch_add(static_cast<uint64_t>(ms * 1000.0));
+    }
+    if (!step.next && ok) {
+        [self _noteTReady:step.length];  // Sol r59: compiled by this process (or already loaded)
+    }
+    {
+        std::lock_guard<std::mutex> lock(_lazyMutex);
+        [_eagerLog addObject:@{ @"name" : name, @"ms" : @(ms), @"ok" : @(ok), @"skipped" : @(skipped || knownRefusal), @"knownRefusal" : @(knownRefusal) }];
+    }
+    if (knownRefusal) {
+        SlothEANERefusals *refusals = [self _ensureANERefusals];
+        [self _appendLogLine:[NSString stringWithFormat:@"# %@ eager compile %@ skipped: the Neural Engine refused it before on %@ / model set %@\n", [NSDate date], name, OrUnknown(refusals.osBuild), OrUnknown(refusals.setID)]];
+    } else if (!skipped) {
+        [self _appendLogLine:[NSString stringWithFormat:@"# %@ eager compile %@ %.0f ms %@\n", [NSDate date], name, ms, ok ? @"ok" : [NSString stringWithFormat:@"failed (%s)", detail.c_str()]]];
+        if (!ok && !step.next) {
+            // Sol r58: a t function whose precompile failed is loaded now, as a lazy load would on first need (it ends
+            // loaded or failed for this process), and the n gate stays shut until that load is done: otherwise its load
+            // during typing could compile beside an n Neural Engine attempt
+            NSLog(@"McBopomofoLM: SlothE eager compile of decoder %@ failed (%s); loading it now, before any next-token function", name, detail.c_str());
+            decoder->requestFunction(false, step.length);
+        } else if (!ok) {
+            NSLog(@"McBopomofoLM: SlothE eager compile of decoder %@ failed (%s); it loads on first need", name, detail.c_str());
+        }
+    }
+    [self _eagerCompileStep:index + 1 decoder:decoder];
 }
 
 // ---- the master switch (v3.4n)
@@ -1196,6 +1751,11 @@ static const EagerStep kEagerOrder[] = { { false, 32 }, { true, 16 }, { false, 6
             NSUInteger index = static_cast<NSUInteger>(strongSelf->_eagerResumeIndex);
             strongSelf->_eagerResumeIndex = -1;
             [strongSelf _eagerCompileStep:index decoder:strongSelf->_decoder];
+        } else {
+            std::lock_guard<std::mutex> lock(strongSelf->_nextGateMutex);
+            if (strongSelf->_heldNextLoads.count > 0) {
+                [strongSelf _startTReadyChainLocked];  // Sol r59: n work held while the switch was off
+            }
         }
     });
 }
@@ -1461,6 +2021,7 @@ static NSArray<NSString *> *AbandonedClaims(NSString *marker)
         BOOL (^action)(NSString *) = clear != nil ? clear : _clearActionForTesting;
         cleared = action != nil ? action(reason) : [self _clearANECacheForMarker:reason];
         if (cleared) {
+            [self _forgetANERefusals:reason];  // Sol r58: a clean compile tries the Neural Engine again too
             if (writeCap) {
                 [version writeToFile:capPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
             }
@@ -1565,7 +2126,23 @@ static BOOL WriteInstallMarkerWithoutLock(NSString *marker)
     }
     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
     [self _appendLogLine:[NSString stringWithFormat:@"# %@ Neural Engine compile cache cleared (%@)\n", [NSDate date], why]];
+    [self _forgetANERefusals:why];  // Sol r58
     return YES;
+}
+
+// Sol r58: whenever the compile cache is cleared (a marker at start-up, the self-repair during a load, the install), the
+// remembered Neural Engine refusals go too: the object if it exists, else the file at this runtime's path.
+- (void)_forgetANERefusals:(NSString *)why
+{
+    SlothEANERefusals *refusals = self.aneRefusals;
+    if (refusals != nil) {
+        [refusals forgetAll];
+    } else if (_aneRefusalsPath.length > 0) {
+        unlink(_aneRefusalsPath.fileSystemRepresentation);
+    } else {
+        return;
+    }
+    [self _appendLogLine:[NSString stringWithFormat:@"# %@ remembered Neural Engine refusals forgotten (%@)\n", [NSDate date], why]];
 }
 
 #pragma mark - The model store (v3.4p)

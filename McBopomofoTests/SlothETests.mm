@@ -17,6 +17,24 @@
 #include <numeric>
 #include <set>
 #include <string>
+
+// v3.4r (macOS 26, reports/v34-app.md §27.4): with SLOTHE_DUMP_DIR set, a reference test also writes the numbers it
+// computed (as %.17g strings), so two builds can be compared on one Mac (lab/ane26/diff_vs_v34q.py).
+static void SlothEDumpValues(NSString *name, NSArray<NSString *> *values)
+{
+    NSString *dir = NSProcessInfo.processInfo.environment[@"SLOTHE_DUMP_DIR"];
+    if (dir.length == 0) {
+        return;
+    }
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:values options:0 error:nil];
+    [data writeToFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".json"]] atomically:YES];
+}
+
+static NSString *SlothEDumpNumber(double v)
+{
+    return [NSString stringWithFormat:@"%.17g", v];
+}
 #include <vector>
 
 #include "SlothEEngine.h"
@@ -245,6 +263,7 @@ static double gEngineLoadMs = 0;
 
     // Per-position log-probs agree with the Python reference (the same Core ML model, coremltools, ANE).
     double maxDiff = 0;
+    NSMutableArray<NSString *> *dump = [NSMutableArray array];
     for (NSDictionary *row in [self fixture:@"logprob_probe.jsonl"]) {
         double ms = 0;
         bool hit = false;
@@ -259,6 +278,7 @@ static double gEngineLoadMs = 0;
             XCTAssertFalse(std::isfinite(lp));
             continue;
         }
+        [dump addObject:SlothEDumpNumber(lp)];
         double diff = std::fabs(lp - [row[@"logp"] doubleValue]);
         maxDiff = std::max(maxDiff, diff);
         XCTAssertLessThan(diff, 1e-3, @"%@ pos %@", row[@"char"], row[@"pos"]);
@@ -275,12 +295,14 @@ static double gEngineLoadMs = 0;
         }
         for (NSArray *pt in row[@"points"]) {
             double lp = McBopomofoSlothE::LogProb(*r, gEngine->vocabulary(), [pt[0] unsignedIntegerValue], [pt[1] intValue]);
+            [dump addObject:SlothEDumpNumber(lp)];
             double diff = std::fabs(lp - [pt[2] doubleValue]);
             maxDiff = std::max(maxDiff, diff);
             XCTAssertLessThan(diff, 1e-3, @"%@ pos %@ char id %@", row[@"sid"], pt[0], pt[1]);
             ++points;
         }
     }
+    SlothEDumpValues(@"testModelLoadScoreAndTiming", dump);
     NSLog(@"SLOTHE_PROBE points=%zu max_abs_logprob_diff_vs_coremltools=%.2e", points + 20, maxDiff);
 
     // 市 wins at ㄕˋ in 我今天去市場買菜.
@@ -350,6 +372,7 @@ static double gEngineLoadMs = 0;
     NSArray<NSDictionary *> *rows = [self fixture:@"rerank_parity.jsonl"];
     XCTAssertEqual(rows.count, 2332u);
     NSUInteger fullMatch = 0, top1Match = 0, scoredCountMatch = 0, loggedDiffs = 0, splitChanged = 0;
+    NSMutableArray<NSString *> *dump = [NSMutableArray array];
     std::vector<double> perItemMs;
     for (NSDictionary *row in rows) {
         auto t0 = std::chrono::steady_clock::now();
@@ -400,6 +423,7 @@ static double gEngineLoadMs = 0;
             [ranking addObject:cands[i]];
         }
         NSArray<NSString *> *want = row[@"ranking"];
+        [dump addObject:[ranking componentsJoinedByString:@","]];
         fullMatch += [ranking isEqualToArray:want];
         top1Match += ranking.count > 0 && want.count > 0 && [ranking[0] isEqualToString:want[0]];
         scoredCountMatch += nScored == [row[@"n_scored"] unsignedIntegerValue];
@@ -407,6 +431,7 @@ static double gEngineLoadMs = 0;
             NSLog(@"SLOTHE_PARITY diff id=%@ got=%@ want=%@", row[@"id"], [ranking componentsJoinedByString:@","], [want componentsJoinedByString:@","]);
         }
     }
+    SlothEDumpValues(@"testRerankParityWithPythonReference", dump);
     NSLog(@"SLOTHE_PARITY items=%lu full_ranking_match=%lu top1_match=%lu n_scored_match=%lu unk_split_changes=%lu per_item_p50_ms=%.3f p95_ms=%.3f (forward cached across items of one sentence)", (unsigned long)rows.count, (unsigned long)fullMatch, (unsigned long)top1Match, (unsigned long)scoredCountMatch, (unsigned long)splitChanged, Percentile(perItemMs, 50), Percentile(perItemMs, 95));
     XCTAssertEqual(scoredCountMatch, rows.count);
     // Same model, same device: the app's ranking equals the reference everywhere.
