@@ -447,6 +447,11 @@ bool VariantTable::isVariantPair(const std::string& a,
   return true;
 }
 
+const std::vector<std::vector<std::string>>& VariantSupplement() {
+  static const std::vector<std::vector<std::string>> classes = {{"帳", "賬"}};
+  return classes;
+}
+
 // ------------------------------------------------------------------- scoring
 
 void ComputeLogZ(ForwardResult* r, const Vocabulary& vocab) {
@@ -563,6 +568,9 @@ bool Engine::load(const std::string& resourceDir,
   }
   if (!variants_.load(JoinPath(resourceDir, "variants.tsv"), error)) {
     return false;
+  }
+  for (const auto& cls : VariantSupplement()) {
+    variants_.addClass(cls);  // v3.4r
   }
   if (backend->charCount() != vocab_.charCount() ||
       backend->syllableCount() != vocab_.syllableCount()) {

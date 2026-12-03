@@ -199,7 +199,7 @@ $$
 
 ### 異體字 guard 與特例
 
-**異體字 guard**（`SlothEWalk.cpp:257`–`:305`）：另外跑一次 β = 0、沒有 pin 的 walk 當基準。in-walk 選的值如果是一音一字，而且跟基準只差在異體字（`variants.tsv` 的 80 組，例如 台／臺），就改回基準的寫法：節點有那個 unigram 就用它；沒有的話，基準的節點剛好鋪滿同一段時改用基準節點；都不行就保留（記為 unrepresentable）。
+**異體字 guard**（`SlothEWalk.cpp:257`–`:305`）：另外跑一次 β = 0、沒有 pin 的 walk 當基準。in-walk 選的值如果是一音一字，而且跟基準只差在異體字（`variants.tsv` 的 80 組，例如 台／臺，加上 v3.4r 在 `Engine::load` 補的 帳／賬，見 `VariantSupplement`），就改回基準的寫法：節點有那個 unigram 就用它；沒有的話，基準的節點剛好鋪滿同一段時改用基準節點；都不行就保留（記為 unrepresentable）。
 
 **特例**：
 
@@ -215,12 +215,13 @@ $$
 
 ### 產生 request 的節點
 
-`BuildDecoderRequests`（`SlothEWalk.cpp:464`）走 in-walk 的節點：
+`BuildDecoderRequests`（`SlothEWalk.cpp:472`）走 in-walk 的節點：
 
 - 節點的 **aligned 候選** = 它的 unigram 裡一音一字的值，去重，照 unigram 順序，各帶 neural 分數（`SlothEWalk.cpp:318`–`:327`）。
 - 使用者沒改過、aligned 候選 ≥ 2 的節點才產生 request。
 - 候選依 neural 分數由高到低排（穩定排序），取前 3 個；`enc` 就是這些 neural 分數。
 - 也記下節點的 `shown`（guard 之後顯示的值）和 `raw`（in-walk 選的 unigram）。
+- v3.4r：`lexicon` 是節點所有 aligned 候選和它們的 LM 分數（不限前 3 個），給下面第 4 步的異體字 guard 用。
 
 ### 整句打分的字串
 
@@ -232,13 +233,14 @@ $$
 
 ### 混合與決策
 
-`DecideDecoderPin`（`SlothEWalk.cpp:496`）：
+`DecideDecoderPin`（`SlothEWalk.cpp:526`）：
 
 1. 每個 decoder 分數都必須有限而且 < 0，否則不決定。
 2. $b_k = \text{enc}_k + \lambda \cdot \text{dec}_k$，取最大的 $k^*$（平手時取前面的，也就是 encoder 分數較高的）。
 3. $p = 1 / \sum_k e^{\,b_k - b_{k^*}}$，也就是 softmax 之後 $k^*$ 的機率。
-4. 以下情況不 pin：$v_{k^*}$ 就是 shown 或 raw；$p < \tau$；$v_{k^*}$ 跟 shown 只差在異體字。
-5. 其餘情況產生 pin（start, len, $v_{k^*}$）。整輪結束後，主執行緒用所有 pin 重跑 in-walk。
+4. v3.4r：$v_{k^*}$ 換成它在 `lexicon` 裡 LM 分數最高的異體字（比 $v_{k^*}$ 自己高才換，`LexiconVariantForm`）。decoder 決定是哪個詞，詞庫決定寫法：例如 decoder 選 賬（−5.82）時改用 帳（−4.50）；詞庫把 付賬 排在 付帳 前面時，付賬 照舊。
+5. 以下情況不 pin：換過的值就是 shown 或 raw；$p < \tau$；換過的值跟 shown 只差在異體字。所以 pin 不會落在詞庫排得比較低的異體字上。
+6. 其餘情況產生 pin（start, len, 換過的值）。整輪結束後，主執行緒用所有 pin 重跑 in-walk。
 
 ### 超過長度時
 

@@ -65,6 +65,8 @@ struct InWalkNode {
   // the node's unigrams whose value is one char per syllable, deduplicated,
   // in unigram order, with their neural term (walk2_cli --nodes)
   std::vector<std::pair<std::string, double>> aligned;
+  // v3.4r: the language-model score of each aligned value (same order)
+  std::vector<double> alignedLM;
 };
 
 // walk2 dec_combo: decoder-gated override. Blend b = enc + lambda * dec over the
@@ -72,6 +74,14 @@ struct InWalkNode {
 // tau, it is neither the shown nor the raw value, and not a variant-only swap.
 // Decoder scores must all be finite and < 0 (walk2 Dec check); otherwise no
 // decision.
+//
+// v3.4r variant guard on pins: the decoder chooses the word, the lexicon its
+// written form. When the top value has an orthographic variant among the
+// node's aligned values that the language model ranks higher, that variant
+// takes its place before the checks above (the highest-ranked one; 賬 -5.82
+// becomes 帳 -4.50). So a pin never lands on a variant the lexicon ranks
+// lower: it is either the lexicon's form or no pin (when that form is the
+// shown or raw value or a variant of the shown value).
 //
 // v3.4 (SlothE/eval-2026-10/): the decoder scores the whole buffer around the
 // candidate instead of the candidate span alone (fullBuffer), with lambda 1:
@@ -112,7 +122,16 @@ struct DecoderRequest {
   std::vector<double> enc;
   std::string shown;
   std::string raw;
+  // v3.4r: every aligned value of the node with its language-model score, for
+  // the variant guard on pins (empty = no substitution)
+  std::vector<std::pair<std::string, double>> lexicon;
 };
+
+// v3.4r: `value`, or its orthographic variant among request.lexicon with the
+// highest language-model score when that score is higher than value's own.
+std::string LexiconVariantForm(const DecoderRequest& request,
+                               const std::string& value,
+                               const VariantTable& variants);
 
 std::vector<DecoderRequest> BuildDecoderRequests(
     const std::vector<InWalkNode>& nodes, size_t topK);

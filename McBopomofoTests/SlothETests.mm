@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "SlothEEngine.h"
+#include "SlothEWalk.h"
 
 using McBopomofoSlothE::Engine;
 using McBopomofoSlothE::MapHow;
@@ -520,6 +521,234 @@ static double gEngineLoadMs = 0;
     const auto *p = static_cast<const unsigned char *>(bytes.bytes);
     XCTAssertTrue(std::all_of(p, p + bytes.length, [](unsigned char c) { return c < 0x80; }));
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+}
+
+@end
+
+#pragma mark - v3.4r variant guard on decoder pins (no model)
+
+// v3.4r: 帳／賬 joins the variant relation (VariantSupplement, added by Engine::load), and a decoder pin takes the
+// lexicon's form of a variant (LexiconVariantForm) before the old checks. No model: the engine runs on a stub encoder.
+namespace {
+class V34rStubEncoder : public McBopomofoSlothE::EncoderBackend {
+ public:
+  V34rStubEncoder(int32_t chars, int32_t syllables) : chars_(chars), syllables_(syllables) {}
+  int32_t charCount() const override { return chars_; }
+  int32_t syllableCount() const override { return syllables_; }
+  size_t maxLength() const override { return 8; }
+  bool logits(const std::vector<int32_t> &ids, std::vector<float> *out) override
+  {
+    out->assign(ids.size() * static_cast<size_t>(chars_), 0.0f);
+    return true;
+  }
+
+ private:
+  int32_t chars_;
+  int32_t syllables_;
+};
+
+// A request at node 0 whose decoder scores make values[favoured] the blend's top with p > 0.9.
+McBopomofoSlothE::DecoderRequest V34rRequest(const std::vector<std::string> &values, const std::string &shown,
+                                             const std::vector<std::pair<std::string, double>> &lexicon)
+{
+  McBopomofoSlothE::DecoderRequest q;
+  q.start = 0;
+  q.len = McBopomofoSlothE::Utf8Length(values[0]);
+  q.values = values;
+  q.enc.assign(values.size(), -1.0);
+  q.shown = q.raw = shown;
+  q.lexicon = lexicon;
+  return q;
+}
+
+std::vector<double> V34rScoresFavouring(size_t n, size_t favoured)
+{
+  std::vector<double> s(n, -20.0);
+  s[favoured] = -10.0;
+  return s;
+}
+
+// variants.tsv alone (the OpenCC classes), as Engine::load reads it before the supplement; empty when unreadable
+VariantTable V34rBundledTable()
+{
+  VariantTable t;
+  std::string error;
+  t.load(std::string([SlothEResourceDir() stringByAppendingPathComponent:@"variants.tsv"].fileSystemRepresentation), &error);
+  return t;
+}
+}  // namespace
+
+@interface SlothEVariantPinGuardTests : XCTestCase
+@end
+
+@implementation SlothEVariantPinGuardTests
+
+- (void)testSupplementAddsChang4WhichOpenCCDoesNotList
+{
+    const auto &supplement = McBopomofoSlothE::VariantSupplement();
+    XCTAssertEqual(supplement.size(), 1u);
+    XCTAssertTrue((supplement[0] == std::vector<std::string> { "帳", "賬" }));
+
+    VariantTable opencc = V34rBundledTable();
+    XCTAssertEqual(opencc.classCount(), 80u, @"variants.tsv changed: the runtime manifest and the model set id change with it");
+    XCTAssertFalse(opencc.isVariantPair("帳", "賬"));
+    XCTAssertFalse(opencc.isVariantPair("結帳", "結賬"));
+
+    // Engine::load adds the supplement (a stub encoder; the vocabulary files are the bundled ones)
+    std::string dir([SlothEResourceDir() fileSystemRepresentation]), error;
+    Vocabulary vocab;
+    XCTAssertTrue(vocab.load(dir, &error), @"%s", error.c_str());
+    Engine engine;
+    XCTAssertTrue(engine.load(dir, std::make_unique<V34rStubEncoder>(vocab.charCount(), vocab.syllableCount()), &error), @"%s", error.c_str());
+    const VariantTable &v = engine.variants();
+    XCTAssertEqual(v.classCount(), 81u);
+    XCTAssertTrue(v.isVariantPair("帳", "賬"));
+    XCTAssertTrue(v.isVariantPair("賬單", "帳單"));
+    XCTAssertTrue(v.isVariantPair("結帳日", "結賬日"));
+    XCTAssertFalse(v.isVariantPair("帳", "障"));
+    XCTAssertFalse(v.isVariantPair("帳單", "障單"));
+    // the OpenCC classes are all still there
+    XCTAssertTrue(v.isVariantPair("臺灣", "台灣"));
+    XCTAssertTrue(v.isVariantPair("裡面", "裏面"));
+    XCTAssertTrue(v.isVariantPair("粽", "糭"));
+}
+
+- (void)testPinTakesTheLexiconFormWhenTheShownValueIsAnotherWord
+{
+    // The node shows 障; the decoder prefers 賬 (the 帳 sense) with p > 0.9. data.txt: 障 -4.05, 帳 -4.50, 賬 -5.82.
+    VariantTable table = V34rBundledTable();
+    for (const auto &cls : McBopomofoSlothE::VariantSupplement()) {
+        table.addClass(cls);
+    }
+    std::vector<std::pair<std::string, double>> lexicon = { { "障", -4.05 }, { "帳", -4.50 }, { "丈", -4.73 }, { "賬", -5.82 } };
+    McBopomofoSlothE::DecoderRequest q = V34rRequest({ "賬", "帳", "障" }, "障", lexicon);
+    std::vector<double> scores = V34rScoresFavouring(3, 0);
+    McBopomofoSlothE::WalkPin pin;
+    McBopomofoSlothE::DecisionTrace trace;
+    XCTAssertTrue(McBopomofoSlothE::DecideDecoderPin(q, scores, McBopomofoSlothE::DecoderParams(), table, &pin, &trace));
+    XCTAssertEqual(pin.value, "帳");
+    XCTAssertEqual(trace.best, 0u, @"the trace keeps the decoder's own top value");
+    XCTAssertTrue(trace.pinned);
+
+    // before v3.4r: no supplement, or no lexicon on the request = the old gate, which pins 賬
+    McBopomofoSlothE::WalkPin old;
+    XCTAssertTrue(McBopomofoSlothE::DecideDecoderPin(q, scores, McBopomofoSlothE::DecoderParams(), V34rBundledTable(), &old));
+    XCTAssertEqual(old.value, "賬");
+    McBopomofoSlothE::DecoderRequest bare = q;
+    bare.lexicon.clear();
+    XCTAssertTrue(McBopomofoSlothE::DecideDecoderPin(bare, scores, McBopomofoSlothE::DecoderParams(), table, &old));
+    XCTAssertEqual(old.value, "賬");
+
+    // the variant form is found among all aligned values, not only the decoder's top 3
+    McBopomofoSlothE::DecoderRequest top2 = V34rRequest({ "賬", "障" }, "障", lexicon);
+    XCTAssertTrue(McBopomofoSlothE::DecideDecoderPin(top2, V34rScoresFavouring(2, 0), McBopomofoSlothE::DecoderParams(), table, &pin));
+    XCTAssertEqual(pin.value, "帳");
+
+    // a non-variant top value is pinned as before
+    XCTAssertTrue(McBopomofoSlothE::DecideDecoderPin(q, V34rScoresFavouring(3, 1), McBopomofoSlothE::DecoderParams(), table, &pin));
+    XCTAssertEqual(pin.value, "帳");
+    XCTAssertFalse(McBopomofoSlothE::DecideDecoderPin(q, V34rScoresFavouring(3, 2), McBopomofoSlothE::DecoderParams(), table, &pin), @"the shown value is never pinned");
+}
+
+- (void)testPinNeverSwitchesTheShownValueToALowerRankedVariant
+{
+    VariantTable table = V34rBundledTable();
+    for (const auto &cls : McBopomofoSlothE::VariantSupplement()) {
+        table.addClass(cls);
+    }
+    // shown 結帳 (-5.49); the decoder prefers 結賬 (-6.57)
+    McBopomofoSlothE::DecoderRequest q = V34rRequest({ "結賬", "結帳" }, "結帳", { { "結帳", -5.49 }, { "結賬", -6.57 } });
+    McBopomofoSlothE::WalkPin pin;
+    XCTAssertFalse(McBopomofoSlothE::DecideDecoderPin(q, V34rScoresFavouring(2, 0), McBopomofoSlothE::DecoderParams(), table, &pin));
+    XCTAssertTrue(McBopomofoSlothE::DecideDecoderPin(q, V34rScoresFavouring(2, 0), McBopomofoSlothE::DecoderParams(), V34rBundledTable(), &pin), @"the old relation lets it through");
+    XCTAssertEqual(pin.value, "結賬");
+    // the v3.0-v3.3 gate (DecoderParams::V2) gets the same guard
+    XCTAssertFalse(McBopomofoSlothE::DecideDecoderPin(q, V34rScoresFavouring(2, 0), McBopomofoSlothE::DecoderParams::V2(), table, &pin));
+}
+
+- (void)testLexiconFormFollowsTheScoresNotTheCharacter
+{
+    VariantTable table = V34rBundledTable();
+    for (const auto &cls : McBopomofoSlothE::VariantSupplement()) {
+        table.addClass(cls);
+    }
+    // data.txt ranks 付賬 (-6.39) above 付帳 (-6.47): there 賬 is the lexicon's form, and stays
+    std::vector<std::pair<std::string, double>> lexicon = { { "腹脹", -5.9 }, { "付賬", -6.39 }, { "付帳", -6.47 } };
+    McBopomofoSlothE::DecoderRequest q = V34rRequest({ "付帳", "付賬", "腹脹" }, "腹脹", lexicon);
+    McBopomofoSlothE::WalkPin pin;
+    XCTAssertTrue(McBopomofoSlothE::DecideDecoderPin(q, V34rScoresFavouring(3, 0), McBopomofoSlothE::DecoderParams(), table, &pin));
+    XCTAssertEqual(pin.value, "付賬");
+    XCTAssertTrue(McBopomofoSlothE::DecideDecoderPin(q, V34rScoresFavouring(3, 1), McBopomofoSlothE::DecoderParams(), table, &pin));
+    XCTAssertEqual(pin.value, "付賬");
+    // a tie keeps the decoder's value (登帳 / 登賬 -7.47 both)
+    McBopomofoSlothE::DecoderRequest tie = V34rRequest({ "登賬", "登帳", "燈" }, "燈", { { "登帳", -7.47 }, { "登賬", -7.47 } });
+    XCTAssertEqual(McBopomofoSlothE::LexiconVariantForm(tie, "登賬", table), "登賬");
+    XCTAssertEqual(McBopomofoSlothE::LexiconVariantForm(tie, "登帳", table), "登帳");
+    // a value that is not in the lexicon list is returned as it is
+    XCTAssertEqual(McBopomofoSlothE::LexiconVariantForm(tie, "等帳", table), "等帳");
+}
+
+// Every pair of every class (the 80 of variants.tsv and the supplement), in both directions: the decoder's top value
+// is the lower-ranked form and the node shows a third word -> the pin is the higher-ranked form; the node shows the
+// higher-ranked form -> no pin.
+- (void)testGuardOnEveryVariantPairOfTheTable
+{
+    VariantTable table = V34rBundledTable();
+    std::vector<std::vector<std::string>> classes;
+    NSString *text = [NSString stringWithContentsOfFile:[SlothEResourceDir() stringByAppendingPathComponent:@"variants.tsv"] encoding:NSUTF8StringEncoding error:nil];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSArray<NSString *> *chars = [line componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        std::vector<std::string> cls;
+        for (NSString *c in chars) {
+            if (c.length > 0) {
+                cls.emplace_back(c.UTF8String);
+            }
+        }
+        if (cls.size() > 1) {
+            classes.push_back(cls);
+        }
+    }
+    for (const auto &cls : McBopomofoSlothE::VariantSupplement()) {
+        table.addClass(cls);
+        classes.push_back(cls);
+    }
+    size_t pairs = 0;
+    for (const auto &cls : classes) {
+        for (const std::string &hi : cls) {
+            for (const std::string &lo : cls) {
+                if (hi == lo) {
+                    continue;
+                }
+                std::vector<std::pair<std::string, double>> lexicon = { { "〇", -3.0 }, { hi, -4.0 }, { lo, -6.0 } };
+                McBopomofoSlothE::WalkPin pin;
+                McBopomofoSlothE::DecoderRequest other = V34rRequest({ lo, hi, "〇" }, "〇", lexicon);
+                XCTAssertTrue(McBopomofoSlothE::DecideDecoderPin(other, V34rScoresFavouring(3, 0), McBopomofoSlothE::DecoderParams(), table, &pin), @"%s/%s", hi.c_str(), lo.c_str());
+                XCTAssertEqual(pin.value, hi);
+                McBopomofoSlothE::DecoderRequest shownHi = V34rRequest({ lo, hi, "〇" }, hi, lexicon);
+                XCTAssertFalse(McBopomofoSlothE::DecideDecoderPin(shownHi, V34rScoresFavouring(3, 0), McBopomofoSlothE::DecoderParams(), table, &pin), @"%s/%s", hi.c_str(), lo.c_str());
+                ++pairs;
+            }
+        }
+    }
+    XCTAssertEqual(pairs, 2u * 83u, @"80 classes give 82 pairs (one class has 3 chars), the supplement 1");
+}
+
+- (void)testRequestsCarryEveryAlignedValueWithItsLanguageModelScore
+{
+    McBopomofoSlothE::InWalkNode n;
+    n.start = 0;
+    n.len = 1;
+    n.raw = n.shown = "障";
+    n.aligned = { { "障", -2.0 }, { "帳", -3.0 }, { "丈", -4.0 }, { "賬", -1.0 } };
+    n.alignedLM = { -4.05, -4.50, -4.73, -5.82 };
+    auto requests = McBopomofoSlothE::BuildDecoderRequests({ n }, 3);
+    XCTAssertEqual(requests.size(), 1u);
+    XCTAssertTrue((requests[0].values == std::vector<std::string> { "賬", "障", "帳" }), @"top 3 by the neural term");
+    XCTAssertEqual(requests[0].lexicon.size(), 4u, @"the lexicon list is not cut to the top 3");
+    XCTAssertEqual(requests[0].lexicon[3].first, "賬");
+    XCTAssertEqual(requests[0].lexicon[3].second, -5.82);
+    n.alignedLM.pop_back();
+    XCTAssertTrue(McBopomofoSlothE::BuildDecoderRequests({ n }, 3)[0].lexicon.empty(), @"no scores, no substitution");
 }
 
 @end

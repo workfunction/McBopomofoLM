@@ -1150,6 +1150,84 @@ static std::vector<InWalkNode> OneCharNodes(size_t n)
     XCTAssertTrue(cache.lookup("ctx999", { "甲加以討論", "乙加以討論" }, &scores));
 }
 
+#pragma mark - v3.4r variant guard on decoder pins
+
+// v3.4r: a decoder pin replaced the Taiwan form 帳 (data.txt ㄓㄤˋ -4.50) with the variant 賬 (-5.82). Neutral
+// sentences (none from a user's text). On v3.4q the whole-buffer gate pinned the 賬 form in six of them (帳單 twice,
+// 帳戶, 結帳, 帳, 帳目; build/evidence/v34r-probe-baseline.log). The decoder still prefers it with p >= tau: the gate
+// before v3.4r (variants.tsv alone, no lexicon list on the request) pins it on the same scores; v3.4r does not, and
+// the final walk shows 帳. data.txt ranks every 帳 form here above its 賬 form.
+- (void)testDecoderPinKeepsTheTaiwanFormOfChang4
+{
+    XCTAssertTrue(gDecEngine != nullptr && gDecoder != nullptr);
+    if (gDecEngine == nullptr || gDecoder == nullptr) {
+        return;
+    }
+    XCTAssertTrue(gDecEngine->variants().isVariantPair("帳", "賬"), @"Engine::load adds the v3.4r supplement");
+    VariantTable opencc;
+    std::string error;
+    XCTAssertTrue(opencc.load(std::string([DecResources() stringByAppendingPathComponent:@"variants.tsv"].fileSystemRepresentation), &error));
+    XCTAssertFalse(opencc.isVariantPair("帳", "賬"));
+
+    NSArray<NSArray<NSString *> *> *sentences = @[
+        @[ @"這個月的帳單已經寄出了", @"ㄓㄜˋ ㄍㄜ˙ ㄩㄝˋ ㄉㄜ˙ ㄓㄤˋ ㄉㄢ ㄧˇ ㄐㄧㄥ ㄐㄧˋ ㄔㄨ ㄌㄜ˙" ],
+        @[ @"請在月底前結帳", @"ㄑㄧㄥˇ ㄗㄞˋ ㄩㄝˋ ㄉㄧˇ ㄑㄧㄢˊ ㄐㄧㄝˊ ㄓㄤˋ" ],
+        @[ @"我想查詢帳戶餘額", @"ㄨㄛˇ ㄒㄧㄤˇ ㄔㄚˊ ㄒㄩㄣˊ ㄓㄤˋ ㄏㄨˋ ㄩˊ ㄜˊ" ],
+        @[ @"結帳日是每月五號", @"ㄐㄧㄝˊ ㄓㄤˋ ㄖˋ ㄕˋ ㄇㄟˇ ㄩㄝˋ ㄨˇ ㄏㄠˋ" ],
+        @[ @"他負責記帳", @"ㄊㄚ ㄈㄨˋ ㄗㄜˊ ㄐㄧˋ ㄓㄤˋ" ],
+        @[ @"這筆帳要算清楚", @"ㄓㄜˋ ㄅㄧˇ ㄓㄤˋ ㄧㄠˋ ㄙㄨㄢˋ ㄑㄧㄥ ㄔㄨˇ" ],
+        @[ @"公司的帳目很清楚", @"ㄍㄨㄥ ㄙ ㄉㄜ˙ ㄓㄤˋ ㄇㄨˋ ㄏㄣˇ ㄑㄧㄥ ㄔㄨˇ" ],
+        @[ @"信用卡帳單", @"ㄒㄧㄣˋ ㄩㄥˋ ㄎㄚˇ ㄓㄤˋ ㄉㄢ" ],
+        @[ @"帳號密碼", @"ㄓㄤˋ ㄏㄠˋ ㄇㄧˋ ㄇㄚˇ" ],
+    ];
+    NSUInteger reproduced = 0;
+    for (NSArray<NSString *> *row in sentences) {
+        std::vector<std::string> readings = DecReadings([row[1] componentsSeparatedByString:@" "]);
+        auto grid = DecGrid(readings);
+        DecoderScoreCache cache;
+        PipelineSlot slot;
+        slot.latestRequested.store(1);
+        PipelineConfig config;
+        config.useDecoder = true;
+        config.recordTrace = true;
+        PipelineResult res = RunPipeline(gDecEngine, gDecoder, &cache, &slot, config, 1, readings, grid->snapshot().get(), 0);
+        XCTAssertTrue(res.encoder != nullptr && res.decoderDone && res.trace != nullptr);
+        if (res.encoder == nullptr || res.trace == nullptr) {
+            continue;
+        }
+        std::vector<InWalkNode> detail;
+        std::string inWalk = WalkText(grid->rescoredWalk(*res.encoder, gDecEngine->vocabulary(), gDecEngine->variants(), InWalkParams(), nullptr, nullptr, &detail));
+        std::string text = WalkText(grid->rescoredWalk(*res.encoder, gDecEngine->vocabulary(), gDecEngine->variants(), InWalkParams(), nullptr, res.pins.empty() ? nullptr : &res.pins));
+        std::vector<DecoderRequest> requests = BuildDecoderRequests(detail, DecoderParams().topK);
+        for (const DecoderTraceEntry &e : res.trace->entries) {
+            if (e.best.find("賬") == std::string::npos || e.prob < DecoderParams().tau || e.dec.empty()) {
+                continue;
+            }
+            // the decoder prefers the 賬 form here: what did the gate before v3.4r do with the same scores?
+            auto q = std::find_if(requests.begin(), requests.end(), [&e](const DecoderRequest &r) { return r.start == e.start && r.len == e.len; });
+            XCTAssertTrue(q != requests.end());
+            if (q == requests.end()) {
+                continue;
+            }
+            DecoderRequest old = *q;
+            old.lexicon.clear();
+            WalkPin oldPin;
+            bool oldPinned = DecideDecoderPin(old, e.dec, DecoderParams(), opencc, &oldPin);
+            NSLog(@"SLOTHE_V34R %@ in-walk=%s final=%s node [%zu,%zu] shown=%s best=%s p=%.3f pin(v3.4r)=%s pin(before)=%s",
+                  row[0], inWalk.c_str(), text.c_str(), e.start, e.len, e.shown.c_str(), e.best.c_str(), e.prob, e.pin.c_str(), oldPinned ? oldPin.value.c_str() : "");
+            if (!oldPinned || oldPin.value.find("賬") == std::string::npos) {
+                continue;  // the old gate did not pin 賬 here either (shown or raw already 賬, or p < tau)
+            }
+            ++reproduced;
+            XCTAssertTrue(e.pin.find("賬") == std::string::npos, @"%@: v3.4r pinned %s", row[0], e.pin.c_str());
+        }
+        XCTAssertTrue(text.find("賬") == std::string::npos, @"%@ shows %s", row[0], text.c_str());
+        XCTAssertTrue(text.find("帳") != std::string::npos, @"%@ shows %s", row[0], text.c_str());
+    }
+    NSLog(@"SLOTHE_V34R the gate before v3.4r would pin 賬 at %lu node(s) of these sentences", (unsigned long)reproduced);
+    XCTAssertGreaterThan(reproduced, 0u, @"no sentence reproduces the 賬 pin: the test would prove nothing");
+}
+
 @end
 
 // Separate class without class-level model loading, so that run alone

@@ -109,6 +109,16 @@ class VariantTable {
   size_t classCount_ = 0;
 };
 
+// v3.4r: variant classes that Engine::load adds to variants.tsv. That file is
+// the union of OpenCC's TWVariants and HKVariants (SlothE/ThirdParty/opencc/),
+// and no OpenCC table links 帳 and 賬: OpenCC keeps them as two characters
+// (STCharacters 帐 -> 帳, 账 -> 賬). Taiwan writes 帳 for both senses, and
+// data.txt has both forms under the same readings (ㄓㄤˋ 帳 -4.50, 賬 -5.82;
+// 40 words in both forms). Kept here, not in variants.tsv, because that file
+// is in the runtime manifest: changing it would change the model set id and
+// make every Mac compile the models again (v3.4p store).
+const std::vector<std::vector<std::string>>& VariantSupplement();
+
 // One forward pass over a reading sequence -- or, when `base` is set, a
 // provisional view (phase 3 anti-flicker): positions < knownPrefix read base's
 // scores, positions from knownPrefix to viewLength are unknown and neutral.

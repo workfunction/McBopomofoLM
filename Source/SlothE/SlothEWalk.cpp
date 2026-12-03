@@ -331,6 +331,7 @@ ReadingGrid::WalkResult SlothEGrid::rescoredWalk(
         }
         seen.push_back(v);
         dn.aligned.emplace_back(v, e.neural);
+        dn.alignedLM.push_back(e.lm);
       }
       detail->push_back(std::move(dn));
     }
@@ -493,11 +494,33 @@ std::vector<DecoderRequest> BuildDecoderRequests(
         req.values.push_back(n.aligned[order[j]].first);
         req.enc.push_back(n.aligned[order[j]].second);
       }
+      if (n.alignedLM.size() == n.aligned.size()) {
+        for (size_t j = 0; j < n.aligned.size(); ++j) {
+          req.lexicon.emplace_back(n.aligned[j].first, n.alignedLM[j]);
+        }
+      }
       out.push_back(std::move(req));
     }
     context += n.shown;
   }
   return out;
+}
+
+std::string LexiconVariantForm(const DecoderRequest& request,
+                               const std::string& value,
+                               const VariantTable& variants) {
+  auto own = std::find_if(request.lexicon.begin(), request.lexicon.end(),
+                          [&value](const auto& e) { return e.first == value; });
+  if (own == request.lexicon.end()) {
+    return value;
+  }
+  const std::pair<std::string, double>* form = &*own;
+  for (const auto& e : request.lexicon) {
+    if (e.second > form->second && variants.isVariantPair(e.first, value)) {
+      form = &e;
+    }
+  }
+  return form->first;
 }
 
 bool DecideDecoderPin(const DecoderRequest& request,
@@ -526,7 +549,7 @@ bool DecideDecoderPin(const DecoderRequest& request,
     z += std::exp(b[k] - b[best]);
   }
   double p = 1.0 / z;
-  const std::string& v = request.values[best];
+  const std::string v = LexiconVariantForm(request, request.values[best], variants);  // v3.4r
   if (trace != nullptr) {
     trace->scored = true;
     trace->blend = b;
