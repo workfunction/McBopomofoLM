@@ -99,4 +99,101 @@ FOUNDATION_EXPORT NSNotificationName const SlothELearnedPicksDidReleaseNotificat
 
 @end
 
+
+// v3.4s: auto-learned phrases (learned-phrases.json, next to learned-picks.json), kept across restarts.
+//
+// Her words that the lexicon lacks (e.g. 重置: data.txt has only 重製 for ㄔㄨㄥˊ-ㄓˋ). The caller (KeyHandler) reports,
+// at commit and for committed text only, at most once per phrase and buffer (Sol r61), changes first:
+//   - a change: a temporary phrase that was shown and committed with other text (if one buffer both keeps and changes
+//     it, it is a change);
+//   - a use: a temporary phrase that was shown and committed unchanged;
+//   - a fix: a 2-4 syllable word made of single-char nodes, one of which she fixed (a window pick or an in-buffer
+//     homophone retype), with closed-class chars trimmed from its ends, that no lexicon or user phrase has.
+// The rule (lab/corrlog/phrases_rule.json; replay in reports/v34-app.md §28):
+//   - the same reading -> word fixed in 2 commits at most `lifeSeconds` (30 days) apart becomes temporary;
+//   - a temporary phrase is a user phrase in the language model (score 0) and its node is fixed like a remembered
+//     pick, so the decoder gate leaves it; it lives `lifeSeconds` after its last use. Lookups check the time (Sol r61):
+//     an expired phrase is gone at once, and `version` changes so the language model drops it; the list is pruned
+//     on the queue afterwards;
+//   - `usesToPromote` (3) uses while temporary make it permanent: it is added to `permanentPhrasesPath`
+//     (learned-phrases.txt in her user phrase folder, user-phrase format, the file 「編輯自動加入的詞」 opens) under
+//     one "# 自動加入 YYYY-MM-DD" line per date, and leaves this store;
+//   - a change drops a temporary phrase at once. A permanent line she deletes is gone: nothing here remembers it,
+//     so it comes back only if she fixes the word twice again.
+//   - at most `capacity` (500) entries, the least recently touched first.
+// The permanent file is never written in place (Sol r61): on the queue the file is read (no symlink, a regular file),
+// the line is added to that text (her lines kept byte for byte), the whole text goes to a new temporary file next to
+// it (O_EXCL|O_NOFOLLOW, the file's own mode, 0600 for a new file), and it is renamed over the file only if the file
+// is still the one read (inode, mtime, size; absent stays absent) and the switch is still on. A changed file is tried
+// once more; then the phrase stays temporary (the next use tries again). Her data.txt is never written. The last
+// checks and the rename hold a lock that the switch and forgetAll take (Sol r62): off or forget either comes first
+// (nothing is written) or waits for that one rename. A save of the file in an editor that still holds the old text
+// can drop a promoted line; it is then gone, like a line she deletes (Sol r62, accepted).
+// SlothELearnedPhrasesDidPromoteNotification (main thread) then asks the key handlers to reload the user phrases.
+// Switches (hidden, default YES, followed at run time): SlothELearnedPhrasesEnabled (this store: off = nothing
+// learned, applied or written; the file is kept) and SlothEUserPhrasesProtectedEnabled (her own user phrases, data.txt
+// and learned-phrases.txt, are fixed like remembered picks, so the decoder gate leaves them). Turning either off, and
+// `forgetAll` (「清除記住的選字」, the temporary list only), post SlothELearnedPhrasesDidReleaseNotification so key
+// handlers release the nodes they fixed for it (Sol r61). Threads, the json file and forget: as SlothELearnedPicks.
+
+/// The hidden defaults keys (Bool, default YES when not set).
+FOUNDATION_EXPORT NSString *const SlothELearnedPhrasesEnabledDefaultsKey;
+FOUNDATION_EXPORT NSString *const SlothEUserPhrasesProtectedDefaultsKey;
+/// Posted on the main thread (object: the store) after a phrase was added to the permanent file.
+FOUNDATION_EXPORT NSNotificationName const SlothELearnedPhrasesDidPromoteNotification;
+/// Posted on the main thread (object: the store) when a switch goes off and after forgetAll. userInfo: the two keys
+/// below (NSNumber Bool): release the nodes fixed for temporary phrases / for her own user phrases.
+FOUNDATION_EXPORT NSNotificationName const SlothELearnedPhrasesDidReleaseNotification;
+FOUNDATION_EXPORT NSString *const SlothELearnedPhrasesReleaseTemporaryKey;
+FOUNDATION_EXPORT NSString *const SlothELearnedPhrasesReleaseUserPhrasesKey;
+
+@interface SlothELearnedPhrases : NSObject
+
+- (instancetype)initWithPath:(nullable NSString *)path defaults:(nullable NSUserDefaults *)defaults NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+
+/// learned-phrases.json; nil = nothing is learned, read or written. Set: the file is read on the queue.
+@property (atomic, copy, nullable) NSString *path;
+/// The permanent file (learned-phrases.txt in her user phrase folder); nil = nothing is promoted (phrases stay
+/// temporary). A test host never has one unless a test sets it.
+@property (atomic, copy, nullable) NSString *permanentPhrasesPath;
+/// The phrases switch and a path.
+@property (readonly, nonatomic) BOOL enabled;
+/// The protection switch for her own user phrases (independent of the path).
+@property (readonly, nonatomic) BOOL protectsUserPhrases;
+@property (readonly, nonatomic) BOOL loaded;
+
+- (void)noteFixWithReading:(NSString *)reading word:(NSString *)word;
+- (void)noteUseWithReading:(NSString *)reading word:(NSString *)word;
+- (void)noteChangeWithReading:(NSString *)reading word:(NSString *)word;
+/// Is reading -> word a temporary phrase now (switch on, not expired)?
+- (BOOL)isTemporaryReading:(NSString *)reading word:(NSString *)word;
+/// Changes whenever the temporary set changes, a switch changes, or a temporary phrase expires (checked here: the
+/// language model's cheap change check).
+@property (readonly, nonatomic) uint64_t version;
+/// The temporary phrases now (not expired) as [[reading, word], ...] (empty when off).
+- (NSArray<NSArray<NSString *> *> *)temporaryPhrases;
+- (void)forgetAll;
+- (void)flush;
+
+@property (atomic, assign) NSUInteger capacity;
+@property (atomic, assign) NSTimeInterval lifeSeconds;
+@property (atomic, assign) NSUInteger usesToPromote;
+@property (atomic, copy, nullable) NSDate * (^clockForTesting)(void);
+/// Tests: runs on the queue after the permanent file's new text is in the temporary file, right before the checks
+/// that precede the rename (the switch, then the file's identity).
+@property (atomic, copy, nullable) void (^beforePermanentRenameHookForTesting)(void);
+/// Tests (Sol r62): runs on the queue right before the permanent file's rename, after the checks passed, with the lock
+/// held that the switch and forgetAll wait for (changing the switch or calling forgetAll on this thread deadlocks).
+@property (atomic, copy, nullable) void (^permanentRenameLockedHookForTesting)(void);
+/// Tests: the write of the permanent file's temporary file fails after this many bytes (-1 = never; default).
+@property (atomic, assign) NSInteger permanentWriteLimitForTesting;
+/// Tests: runs in temporaryPhrases after it took the snapshot, before it reads it.
+@property (atomic, copy, nullable) void (^snapshotTakenHookForTesting)(void);
+- (void)waitForTesting;
+/// Tests: [fixes, temporary (0/1), uses, last] of one entry, or nil.
+- (nullable NSArray<NSNumber *> *)entryForTestingReading:(NSString *)reading word:(NSString *)word;
+
+@end
+
 NS_ASSUME_NONNULL_END

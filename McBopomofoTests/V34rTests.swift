@@ -10,6 +10,7 @@
 // The hidden preference is SlothELearnedPicksEnabled (Bool, default YES). All sentences here are made up for the
 // tests.
 
+import AppKit
 import XCTest
 
 @testable import McBopomofo
@@ -908,5 +909,877 @@ final class V34rModelTests: V34rKeyHandlerCase {
         let text = typed(readings, remembering: ("ㄐㄧˋ", "記"))
         NSLog("V34R_MODEL with ㄐㄧˋ -> 記 remembered, inside 經濟: %@", text)
         XCTAssertEqual(text, "我們在討論經濟")
+    }
+}
+
+// MARK: - v3.4s auto-learned phrases
+
+private let chungchih = "ㄔㄨㄥˊ-ㄓˋ"  // 重置 is not in data.txt (only 重製 and longer words)
+private let promotedToday = "# 自動加入 2027-01-15\n重置 ㄔㄨㄥˊ-ㄓˋ\n"  // the store tests' clock: 2027-01-15
+
+private func contents(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
+private func posixMode(_ path: String) -> Int? {
+    ((try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? NSNumber)?.intValue
+}
+
+final class V34sPhraseStoreTests: XCTestCase {
+    var dir = ""
+    var defaults = SwitchDefaults(suiteName: nil)!
+    var now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    override func setUpWithError() throws {
+        dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("v34s-" + UUID().uuidString)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defaults = SwitchDefaults(suiteName: nil)!
+        now = Date(timeIntervalSince1970: 1_800_000_000)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(atPath: dir)
+    }
+
+    var path: String { (dir as NSString).appendingPathComponent("learned-phrases.json") }
+    /// The permanent file, in her user phrase folder next to data.txt.
+    var learnedFile: String { (dir as NSString).appendingPathComponent("learned-phrases.txt") }
+    var userFile: String { (dir as NSString).appendingPathComponent("data.txt") }
+
+    func store() -> SlothELearnedPhrases {
+        let s = SlothELearnedPhrases(path: path, defaults: defaults)
+        s.clockForTesting = { [unowned self] in self.now }
+        s.permanentPhrasesPath = learnedFile
+        s.waitForTesting()
+        return s
+    }
+
+    func fix(_ s: SlothELearnedPhrases, _ r: String = chungchih, _ w: String = "重置") { s.noteFix(withReading: r, word: w); s.waitForTesting() }
+    func use(_ s: SlothELearnedPhrases, _ r: String = chungchih, _ w: String = "重置") { s.noteUse(withReading: r, word: w); s.waitForTesting() }
+    /// Temporary with two uses: the next use promotes it.
+    func almostPermanent(_ s: SlothELearnedPhrases) { fix(s); fix(s); use(s); use(s) }
+
+    func testTwoFixesWithin30DaysMakeATemporaryPhrase() {
+        let s = store()
+        fix(s)
+        XCTAssertFalse(s.isTemporaryReading(chungchih, word: "重置"), "one fix teaches nothing yet")
+        now = now.addingTimeInterval(29 * day)
+        fix(s)
+        XCTAssertTrue(s.isTemporaryReading(chungchih, word: "重置"))
+        XCTAssertEqual(s.temporaryPhrases().first, [chungchih, "重置"])
+        // two fixes more than 30 days apart do not
+        fix(s, "ㄐㄧㄚˇ-ㄧˇ", "甲乙")
+        now = now.addingTimeInterval(31 * day)
+        fix(s, "ㄐㄧㄚˇ-ㄧˇ", "甲乙")
+        XCTAssertFalse(s.isTemporaryReading("ㄐㄧㄚˇ-ㄧˇ", word: "甲乙"))
+    }
+
+    // Sol r61 #1: the promotion goes to learned-phrases.txt (created 0600 when missing); her data.txt is never written.
+    func testThreeUsesPromoteItIntoTheLearnedFileNeverHerDataFile() throws {
+        try "她的詞 ㄊㄚ-ㄉㄜ˙-ㄘˊ".write(toFile: userFile, atomically: true, encoding: .utf8)
+        let s = store()
+        let promoted = expectation(forNotification: .SlothELearnedPhrasesDidPromote, object: s)
+        almostPermanent(s)
+        XCTAssertNotNil(s.entry(forTestingReading: chungchih, word: "重置"), "still temporary after 2 uses")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile))
+        use(s)
+        wait(for: [promoted], timeout: 5)
+        XCTAssertEqual(contents(learnedFile), promotedToday)
+        XCTAssertEqual(posixMode(learnedFile), 0o600, "a new file is private")
+        XCTAssertEqual(contents(userFile), "她的詞 ㄊㄚ-ㄉㄜ˙-ㄘˊ", "her data.txt is untouched")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile + ".tmp"))
+        XCTAssertNil(s.entry(forTestingReading: chungchih, word: "重置"), "permanent: it left the temporary list")
+        XCTAssertFalse(s.isTemporaryReading(chungchih, word: "重置"))
+    }
+
+    // Sol r61 #1: one date line per date; her lines (a last line without its newline, her comments, her order) are kept
+    // byte for byte, and so is the file's mode.
+    func testOneDateLinePerDateAndHerLinesKeptByteForByte() throws {
+        let hers = "# 我的註解\n甲乙 ㄐㄧㄚˇ-ㄧˇ\n# 自動加入 2027-01-15\n設定 ㄕㄜˋ-ㄉㄧㄥˋ\n\n# 自動加入 2027-01-10\n舊詞 ㄐㄧㄡˋ-ㄘˊ"
+        try hers.write(toFile: learnedFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: learnedFile)
+        let s = store()
+        almostPermanent(s)
+        use(s)
+        let first = "# 我的註解\n甲乙 ㄐㄧㄚˇ-ㄧˇ\n# 自動加入 2027-01-15\n設定 ㄕㄜˋ-ㄉㄧㄥˋ\n重置 ㄔㄨㄥˊ-ㄓˋ\n\n# 自動加入 2027-01-10\n舊詞 ㄐㄧㄡˋ-ㄘˊ\n"
+        XCTAssertEqual(contents(learnedFile), first, "under today's line, after its last phrase")
+        XCTAssertEqual(posixMode(learnedFile), 0o644, "her file keeps its mode")
+        now = now.addingTimeInterval(2 * day)
+        almostPermanent(s)  // not temporary any more: learned again, then used three times
+        use(s)
+        XCTAssertNil(s.entry(forTestingReading: chungchih, word: "重置"), "already in the file: not added twice")
+        XCTAssertEqual(contents(learnedFile), first)
+        let ling = "ㄌㄧㄥˋ-ㄘˊ"
+        fix(s, ling, "另詞"); fix(s, ling, "另詞"); use(s, ling, "另詞"); use(s, ling, "另詞"); use(s, ling, "另詞")
+        XCTAssertEqual(contents(learnedFile), first + "# 自動加入 2027-01-17\n另詞 ㄌㄧㄥˋ-ㄘˊ\n", "a new date gets its own line")
+    }
+
+    // Sol r61 #1: a line she deletes is gone; only learning the word from scratch (two fixes, three uses) adds it again.
+    func testALineSheDeletesIsNotAddedBack() throws {
+        let s = store()
+        almostPermanent(s)
+        use(s)
+        XCTAssertEqual(contents(learnedFile), promotedToday)
+        try "# 自動加入 2027-01-15\n".write(toFile: learnedFile, atomically: true, encoding: .utf8)  // her editor
+        use(s); use(s); use(s)
+        XCTAssertEqual(contents(learnedFile), "# 自動加入 2027-01-15\n", "uses of a word that is not temporary add nothing")
+        fix(s)
+        XCTAssertFalse(s.isTemporaryReading(chungchih, word: "重置"), "one fix after her deletion: not yet")
+        fix(s)
+        XCTAssertTrue(s.isTemporaryReading(chungchih, word: "重置"), "learned again from scratch")
+        use(s); use(s)
+        XCTAssertEqual(contents(learnedFile), "# 自動加入 2027-01-15\n")
+        use(s)
+        XCTAssertEqual(contents(learnedFile), promotedToday, "the third use of the new temporary phrase adds it again")
+    }
+
+    // Sol r61 #2: a write that fails part way leaves her file as it was (the temporary file is removed) and the phrase
+    // temporary; the next use writes it.
+    func testAFailedWriteLeavesTheFileAsItWasAndThePhraseTemporary() throws {
+        let hers = "甲乙 ㄐㄧㄚˇ-ㄧˇ\n"
+        try hers.write(toFile: learnedFile, atomically: true, encoding: .utf8)
+        let s = store()
+        s.permanentWriteLimitForTesting = 10  // inside a char of her line
+        almostPermanent(s)
+        use(s)
+        XCTAssertEqual(contents(learnedFile), hers)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile + ".tmp"))
+        XCTAssertTrue(s.isTemporaryReading(chungchih, word: "重置"), "not promoted: it stays temporary")
+        s.permanentWriteLimitForTesting = -1
+        use(s)
+        XCTAssertEqual(contents(learnedFile), hers + promotedToday)
+        XCTAssertFalse(s.isTemporaryReading(chungchih, word: "重置"))
+    }
+
+    // Sol r61 #2: her editor saves between the read and the rename: her save is read again and kept.
+    func testHerSaveDuringTheWriteIsKept() throws {
+        try "甲乙 ㄐㄧㄚˇ-ㄧˇ\n".write(toFile: learnedFile, atomically: true, encoding: .utf8)
+        let s = store()
+        almostPermanent(s)
+        var tries = 0
+        let file = learnedFile
+        s.beforePermanentRenameHookForTesting = {
+            tries += 1
+            if tries == 1 {
+                try? "甲乙 ㄐㄧㄚˇ-ㄧˇ\n她剛加的 ㄊㄚ-ㄍㄤ-ㄐㄧㄚ-ㄉㄜ˙\n".write(toFile: file, atomically: true, encoding: .utf8)
+            }
+        }
+        use(s)
+        XCTAssertEqual(tries, 2, "read and tried once more")
+        XCTAssertEqual(contents(learnedFile), "甲乙 ㄐㄧㄚˇ-ㄧˇ\n她剛加的 ㄊㄚ-ㄍㄤ-ㄐㄧㄚ-ㄉㄜ˙\n" + promotedToday)
+        XCTAssertFalse(s.isTemporaryReading(chungchih, word: "重置"))
+        // a file she creates while there was none is read again too
+        try FileManager.default.removeItem(atPath: learnedFile)
+        tries = 0
+        s.beforePermanentRenameHookForTesting = {
+            tries += 1
+            if tries == 1 { try? "她的 ㄊㄚ-ㄉㄜ˙\n".write(toFile: file, atomically: true, encoding: .utf8) }
+        }
+        let ling = "ㄌㄧㄥˋ-ㄘˊ"
+        fix(s, ling, "另詞"); fix(s, ling, "另詞"); use(s, ling, "另詞"); use(s, ling, "另詞"); use(s, ling, "另詞")
+        XCTAssertEqual(contents(learnedFile), "她的 ㄊㄚ-ㄉㄜ˙\n# 自動加入 2027-01-15\n另詞 ㄌㄧㄥˋ-ㄘˊ\n")
+    }
+
+    // Sol r61 #2: changed again during the second try: it gives up, her file is hers, and the phrase stays temporary.
+    func testTwoSavesDuringTheWriteGiveUpAndItStaysTemporary() throws {
+        try "甲乙 ㄐㄧㄚˇ-ㄧˇ\n".write(toFile: learnedFile, atomically: true, encoding: .utf8)
+        let s = store()
+        almostPermanent(s)
+        var tries = 0
+        let file = learnedFile
+        s.beforePermanentRenameHookForTesting = {
+            tries += 1
+            try? ("甲乙 ㄐㄧㄚˇ-ㄧˇ\n" + String(repeating: "#\n", count: tries)).write(toFile: file, atomically: true, encoding: .utf8)
+        }
+        use(s)
+        XCTAssertEqual(tries, 2)
+        XCTAssertEqual(contents(learnedFile), "甲乙 ㄐㄧㄚˇ-ㄧˇ\n#\n#\n", "her last save")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile + ".tmp"))
+        XCTAssertTrue(s.isTemporaryReading(chungchih, word: "重置"))
+    }
+
+    // Sol r61 #3: the switch is read again right before the rename: off meanwhile = nothing written.
+    func testSwitchingOffDuringThePromotionWritesNothing() throws {
+        let s = store()
+        almostPermanent(s)
+        let switches = defaults
+        s.beforePermanentRenameHookForTesting = { switches.set(false, forKey: SlothELearnedPhrasesEnabledDefaultsKey) }
+        use(s)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile), "off: not written")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile + ".tmp"))
+        s.beforePermanentRenameHookForTesting = nil
+        defaults.set(true, forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        XCTAssertTrue(s.isTemporaryReading(chungchih, word: "重置"), "kept temporary")
+    }
+
+    // Sol r62 #2: off and forget take the lock the last checks and the rename hold: one that comes while the rename is
+    // under way waits for it, so nothing reaches the file after it returns (forget before the checks: nothing written).
+    func testOffAndForgetWaitForARenameUnderWay() throws {
+        for action in ["off", "forget"] {
+            try? FileManager.default.removeItem(atPath: learnedFile)
+            defaults.set(true, forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+            let s = store()
+            almostPermanent(s)
+            let switches = defaults
+            let file = learnedFile
+            let returned = DispatchSemaphore(value: 0)
+            let flags = NSLock()
+            var returnedDuringRename = false
+            var fileWasThereWhenItReturned = false
+            s.permanentRenameLockedHookForTesting = {
+                DispatchQueue.global().async {
+                    if action == "off" {
+                        switches.set(false, forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+                    } else {
+                        s.forgetAll()
+                    }
+                    flags.lock()
+                    fileWasThereWhenItReturned = FileManager.default.fileExists(atPath: file)
+                    flags.unlock()
+                    returned.signal()
+                }
+                if returned.wait(timeout: .now() + 0.5) == .success {
+                    flags.lock()
+                    returnedDuringRename = true
+                    flags.unlock()
+                    returned.signal()
+                }
+            }
+            use(s)
+            s.permanentRenameLockedHookForTesting = nil
+            XCTAssertEqual(returned.wait(timeout: .now() + 10), .success, action)
+            flags.lock()
+            XCTAssertFalse(returnedDuringRename, "\(action) did not return between the checks and the rename")
+            XCTAssertTrue(fileWasThereWhenItReturned, "\(action): the rename it waited for was done when it returned")
+            flags.unlock()
+            XCTAssertEqual(contents(learnedFile), promotedToday, action)
+        }
+        // forget right before the checks: nothing is written
+        try FileManager.default.removeItem(atPath: learnedFile)
+        defaults.set(true, forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        let s = store()
+        almostPermanent(s)
+        s.beforePermanentRenameHookForTesting = { [unowned s] in s.forgetAll() }
+        use(s)
+        s.beforePermanentRenameHookForTesting = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile + ".tmp"))
+    }
+
+    func testPromotionNeverWritesThroughALinkNorCreatesAFolder() throws {
+        let victim = (dir as NSString).appendingPathComponent("victim.txt")
+        try "keep".write(toFile: victim, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: learnedFile, withDestinationPath: victim)
+        let s = store()
+        almostPermanent(s)
+        use(s)
+        XCTAssertEqual(contents(victim), "keep")
+        XCTAssertTrue(s.isTemporaryReading(chungchih, word: "重置"), "not promoted: it stays temporary")
+        let missing = (dir as NSString).appendingPathComponent("missing/learned-phrases.txt")
+        s.permanentPhrasesPath = missing
+        use(s)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (missing as NSString).deletingLastPathComponent))
+        XCTAssertTrue(s.isTemporaryReading(chungchih, word: "重置"))
+    }
+
+    func testForgetClearsTemporaryPhrasesNotTheLearnedFile() throws {
+        try promotedToday.write(toFile: learnedFile, atomically: true, encoding: .utf8)
+        let s = store()
+        fix(s, "ㄐㄧㄚˇ-ㄧˇ", "甲乙"); fix(s, "ㄐㄧㄚˇ-ㄧˇ", "甲乙")
+        s.flush()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        s.forgetAll()
+        XCTAssertFalse(s.isTemporaryReading("ㄐㄧㄚˇ-ㄧˇ", word: "甲乙"), "at once")
+        s.waitForTesting()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertEqual(contents(learnedFile), promotedToday)
+    }
+
+    func testKeptAcrossANewStoreAndOffMeansNothing() throws {
+        let s = store()
+        fix(s); fix(s)
+        s.flush()
+        XCTAssertEqual(posixMode(path), 0o600)
+        XCTAssertTrue(store().isTemporaryReading(chungchih, word: "重置"), "read back by a new store")
+        defaults.set(false, forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        XCTAssertFalse(s.isTemporaryReading(chungchih, word: "重置"))
+        XCTAssertTrue(s.temporaryPhrases().isEmpty)
+        XCTAssertTrue(s.protectsUserPhrases, "the protection of her own phrases has its own switch")
+        defaults.set(false, forKey: SlothEUserPhrasesProtectedDefaultsKey)
+        XCTAssertFalse(s.protectsUserPhrases)
+    }
+
+    // Sol r61 #6: no change is needed for an expired phrase to go: lookups check the time, the version changes (the
+    // language model drops it), and the list is pruned afterwards.
+    func testAnExpiredPhraseIsGoneWithoutAnyChange() {
+        let s = store()
+        fix(s); fix(s)
+        now = now.addingTimeInterval(20 * day)
+        use(s)
+        let before = s.version
+        now = now.addingTimeInterval(29 * day)
+        XCTAssertTrue(s.isTemporaryReading(chungchih, word: "重置"), "29 days after the last use")
+        XCTAssertEqual(s.version, before)
+        now = now.addingTimeInterval(2 * day)
+        XCTAssertFalse(s.isTemporaryReading(chungchih, word: "重置"), "31 days after the last use, nothing else happened")
+        XCTAssertTrue(s.temporaryPhrases().isEmpty)
+        XCTAssertNotEqual(s.version, before)
+        s.waitForTesting()
+        XCTAssertNil(s.entry(forTestingReading: chungchih, word: "重置"), "pruned on the queue")
+    }
+
+    // Sol r61 #5: temporaryPhrases holds the snapshot it reads; one replaced meanwhile is not freed under it.
+    func testTemporaryPhrasesHoldsTheSnapshotItReads() {
+        let s = store()
+        fix(s); fix(s)
+        s.snapshotTakenHookForTesting = { [unowned s] in s.forgetAll() }  // replaces the snapshot mid-read
+        XCTAssertEqual(s.temporaryPhrases(), [[chungchih, "重置"]], "the snapshot it took")
+        s.snapshotTakenHookForTesting = nil
+        XCTAssertTrue(s.temporaryPhrases().isEmpty)
+        DispatchQueue.concurrentPerform(iterations: 4) { i in
+            for _ in 0..<300 {
+                if i == 0 {
+                    s.noteFix(withReading: chungchih, word: "重置")
+                    s.noteFix(withReading: chungchih, word: "重置")
+                    s.forgetAll()
+                } else {
+                    _ = s.temporaryPhrases()
+                }
+            }
+        }
+        s.waitForTesting()
+    }
+
+    // Sol r61 #7: turning a switch off and forgetting post a release for the key handlers.
+    func testOffAndForgetPostARelease() {
+        let s = store()
+        func released(temporary: Bool, userPhrases: Bool) -> XCTestExpectation {
+            expectation(forNotification: .SlothELearnedPhrasesDidRelease, object: s) { note in
+                note.userInfo?[SlothELearnedPhrasesReleaseTemporaryKey] as? Bool == temporary
+                    && note.userInfo?[SlothELearnedPhrasesReleaseUserPhrasesKey] as? Bool == userPhrases
+            }
+        }
+        var e = released(temporary: true, userPhrases: false)
+        defaults.set(false, forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        wait(for: [e], timeout: 2)
+        e = released(temporary: false, userPhrases: true)
+        defaults.set(false, forKey: SlothEUserPhrasesProtectedDefaultsKey)
+        wait(for: [e], timeout: 2)
+        defaults.set(true, forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        e = released(temporary: true, userPhrases: false)
+        s.forgetAll()
+        wait(for: [e], timeout: 2)
+    }
+}
+
+/// The stock walk (no models). 重製 is the plain walk's word for ㄔㄨㄥˊ-ㄓˋ; 重置 is not in the lexicon.
+final class V34sPhraseKeyHandlerTests: V34rKeyHandlerCase {
+    let reading = ["ㄔㄨㄥˊ", "ㄓˋ"]
+    var learnedFile = ""
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        UserDefaults.standard.set(false, forKey: "SlothELearnedPicksEnabled")  // the phrases alone
+        UserDefaults.standard.removeObject(forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: SlothEUserPhrasesProtectedDefaultsKey)
+        learnedFile = (dir as NSString).appendingPathComponent("learned-phrases.txt")
+    }
+
+    override func tearDownWithError() throws {
+        UserDefaults.standard.removeObject(forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: SlothEUserPhrasesProtectedDefaultsKey)
+        // the test host's own file (its dev user phrase folder), as at launch
+        LanguageModelManager.loadLearnedPhrases(forTesting: LanguageModelManager.learnedPhrasesDataPathMcBopomofo)
+        try super.tearDownWithError()
+    }
+
+    func phraseRuntime() -> SlothERuntime {
+        let runtime = learningRuntime()
+        runtime.learnedPhrases.waitForTesting()
+        runtime.learnedPhrases.permanentPhrasesPath = learnedFile
+        return runtime
+    }
+
+    /// Types 重製, picks 置 on its second syllable, commits; returns what was committed.
+    @discardableResult
+    func fixedBuffer(_ runtime: SlothERuntime) -> String? {
+        let rig = Rig(runtime)
+        rig.typeReadings(reading)
+        XCTAssertEqual(rig.buffer, "重製")
+        pick(rig, "置")
+        commit(rig)
+        runtime.learnedPhrases.waitForTesting()
+        LanguageModelManager.resetUserOverrideModelForTesting()
+        return rig.delegate.committed.last
+    }
+
+    func plainBuffer(_ runtime: SlothERuntime, change: String? = nil) -> (shown: String, pinned: [String]) {
+        let rig = Rig(runtime)
+        rig.typeReadings(reading)
+        let shown = rig.buffer
+        let pinned = rig.handler.phrasePinnedForTesting
+        if let change = change {
+            pick(rig, change)
+        }
+        commit(rig)
+        runtime.learnedPhrases.waitForTesting()
+        LanguageModelManager.resetUserOverrideModelForTesting()
+        return (shown, pinned)
+    }
+
+    func uses(_ runtime: SlothERuntime) -> NSNumber? { runtime.learnedPhrases.entry(forTestingReading: chungchih, word: "重置")?[2] }
+
+    func testTwoFixesLearnTheWordAndItShowsAndIsPinned() throws {
+        let runtime = phraseRuntime()
+        XCTAssertEqual(fixedBuffer(runtime), "重置")
+        XCTAssertEqual(runtime.learnedPhrases.entry(forTestingReading: chungchih, word: "重置")?.first, 1)
+        XCTAssertEqual(plainBuffer(runtime).shown, "重製", "one fix teaches nothing")
+        fixedBuffer(runtime)
+        XCTAssertTrue(runtime.learnedPhrases.isTemporaryReading(chungchih, word: "重置"))
+        let next = plainBuffer(runtime)
+        XCTAssertEqual(next.shown, "重置", "a temporary phrase is a user phrase")
+        XCTAssertEqual(next.pinned, ["重置"], "and its node is fixed: the decoder gate makes no request for it")
+        XCTAssertEqual(uses(runtime), 1, "a kept commit is a use")
+    }
+
+    // Sol r61 #1: three uses write learned-phrases.txt; loaded as her user phrases it shows the word and keeps it from
+    // the decoder gate.
+    func testThreeUsesPromoteIntoTheLearnedFileWhichIsAUserPhraseFile() throws {
+        let runtime = phraseRuntime()
+        fixedBuffer(runtime)
+        fixedBuffer(runtime)
+        let promoted = expectation(forNotification: .SlothELearnedPhrasesDidPromote, object: runtime.learnedPhrases)
+        for _ in 0..<3 {
+            XCTAssertEqual(plainBuffer(runtime).shown, "重置")
+        }
+        wait(for: [promoted], timeout: 5)
+        let text = try XCTUnwrap(contents(learnedFile))
+        XCTAssertTrue(text.hasPrefix("# 自動加入 ") && text.hasSuffix("\n重置 ㄔㄨㄥˊ-ㄓˋ\n"), text)
+        XCTAssertFalse(runtime.learnedPhrases.isTemporaryReading(chungchih, word: "重置"))
+        LanguageModelManager.loadLearnedPhrases(forTesting: learnedFile)  // what the reload does with her folder's file
+        let rig = Rig(runtime)
+        rig.typeReadings(reading)
+        XCTAssertEqual(rig.buffer, "重置", "a permanent phrase is a user phrase")
+        XCTAssertEqual(rig.handler.walkOverriddenForTesting, ["重置"], "and protected like her own")
+    }
+
+    // Sol r61 #4: a phrase counts once per committed buffer, however often it is in it.
+    func testAPhraseCountsOncePerBuffer() throws {
+        let runtime = phraseRuntime()
+        fixedBuffer(runtime)
+        fixedBuffer(runtime)
+        let rig = Rig(runtime)
+        rig.typeReadings(reading + reading + reading)
+        XCTAssertEqual(rig.buffer, "重置重置重置")
+        XCTAssertEqual(rig.handler.phrasePinnedForTesting, ["重置", "重置", "重置"])
+        commit(rig)
+        runtime.learnedPhrases.waitForTesting()
+        XCTAssertEqual(uses(runtime), 1, "three in one buffer are one use")
+        XCTAssertTrue(runtime.learnedPhrases.isTemporaryReading(chungchih, word: "重置"), "not promoted")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile))
+    }
+
+    // Sol r61 #4: a buffer that keeps it once and changes it once is a change, even as what would be the third use.
+    func testABufferThatKeepsAndChangesItIsAChange() throws {
+        let runtime = phraseRuntime()
+        fixedBuffer(runtime)
+        fixedBuffer(runtime)
+        plainBuffer(runtime)
+        plainBuffer(runtime)
+        XCTAssertEqual(uses(runtime), 2)
+        let rig = Rig(runtime)
+        rig.typeReadings(reading + reading)
+        XCTAssertEqual(rig.buffer, "重置重置")
+        pick(rig, "重製")  // the window at the end: the second one
+        XCTAssertEqual(rig.buffer, "重置重製")
+        commit(rig)
+        runtime.learnedPhrases.waitForTesting()
+        XCTAssertFalse(runtime.learnedPhrases.isTemporaryReading(chungchih, word: "重置"), "changed: dropped")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: learnedFile), "never promoted")
+    }
+
+    func testChangingATemporaryPhraseAwayDropsIt() throws {
+        let runtime = phraseRuntime()
+        fixedBuffer(runtime)
+        fixedBuffer(runtime)
+        XCTAssertEqual(plainBuffer(runtime, change: "重製").shown, "重置")
+        XCTAssertFalse(runtime.learnedPhrases.isTemporaryReading(chungchih, word: "重置"), "changed away at commit: dropped")
+        XCTAssertEqual(plainBuffer(runtime).shown, "重製")
+    }
+
+    // Sol r61 #6: 30 days after its last use, with nothing else learned, it is neither shown nor fixed.
+    func testAnExpiredPhraseIsNeitherShownNorFixed() throws {
+        let runtime = phraseRuntime()
+        fixedBuffer(runtime)
+        fixedBuffer(runtime)
+        let later = Date().addingTimeInterval(31 * day)
+        runtime.learnedPhrases.clockForTesting = { later }
+        let next = plainBuffer(runtime)
+        XCTAssertEqual(next.shown, "重製")
+        XCTAssertEqual(next.pinned, [])
+    }
+
+    // Sol r62 #3: a phrase that expires while the buffer is open loses its fixed node at the next syllable.
+    func testAnExpiredPhraseIsReleasedInTheOpenBufferAtTheNextSyllable() throws {
+        let runtime = phraseRuntime()
+        fixedBuffer(runtime)
+        fixedBuffer(runtime)
+        let rig = Rig(runtime)
+        rig.typeReadings(reading)
+        XCTAssertEqual(rig.handler.walkOverriddenForTesting, ["重置"])
+        let later = Date().addingTimeInterval(31 * day)
+        runtime.learnedPhrases.clockForTesting = { later }
+        rig.typeReadings(["ㄧˊ"])
+        XCTAssertFalse(rig.handler.walkOverriddenForTesting.contains("重置"), "\(rig.handler.walkOverriddenForTesting)")
+        XCTAssertEqual(rig.handler.phrasePinnedForTesting, [])
+    }
+
+    // Sol r61 #7: switching off, forgetting, and switching the protection of her own phrases off release the nodes fixed
+    // for them in the buffer on screen.
+    func testOffForgetAndProtectionOffReleaseTheLivePins() throws {
+        let runtime = phraseRuntime()
+        fixedBuffer(runtime)
+        fixedBuffer(runtime)
+
+        var rig = Rig(runtime)
+        rig.typeReadings(reading)
+        XCTAssertEqual(rig.handler.walkOverriddenForTesting, ["重置"])
+        UserDefaults.standard.set(false, forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        XCTAssertEqual(rig.handler.walkOverriddenForTesting, [], "switched off: released")
+        XCTAssertEqual(rig.handler.phrasePinnedForTesting, [])
+        UserDefaults.standard.removeObject(forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+
+        rig = Rig(runtime)
+        rig.typeReadings(reading)
+        XCTAssertEqual(rig.handler.walkOverriddenForTesting, ["重置"], "still temporary: off keeps the list")
+        runtime.learnedPhrases.forgetAll()
+        XCTAssertEqual(rig.handler.walkOverriddenForTesting, [], "forgotten: released")
+
+        try "重置 ㄔㄨㄥˊ-ㄓˋ\n".write(toFile: learnedFile, atomically: true, encoding: .utf8)
+        LanguageModelManager.loadLearnedPhrases(forTesting: learnedFile)
+        rig = Rig(runtime)
+        rig.typeReadings(reading)
+        XCTAssertEqual(rig.buffer, "重置")
+        XCTAssertEqual(rig.handler.walkOverriddenForTesting, ["重置"], "her own phrase is protected")
+        UserDefaults.standard.set(false, forKey: SlothEUserPhrasesProtectedDefaultsKey)
+        XCTAssertEqual(rig.handler.walkOverriddenForTesting, [], "protection off: released")
+    }
+
+    func testAnErasedBufferTeachesNothing() throws {
+        let runtime = phraseRuntime()
+        for _ in 0..<2 {
+            let rig = Rig(runtime)
+            rig.typeReadings(reading)
+            pick(rig, "置")
+            backspace(rig); backspace(rig)
+            XCTAssertEqual(rig.buffer, "")
+            LanguageModelManager.resetUserOverrideModelForTesting()
+        }
+        runtime.learnedPhrases.waitForTesting()
+        XCTAssertNil(runtime.learnedPhrases.entry(forTestingReading: chungchih, word: "重置"))
+    }
+
+    func testAPickAfterAnInBufferRetypeIsAFix() throws {
+        // 重製: backspace the 製, retype ㄓˋ and pick 置 ... the retype alone shows 製 again, so the window pick is
+        // what makes it 置; this checks a fix found through the delete record (the char at that position changed)
+        let runtime = phraseRuntime()
+        let rig = Rig(runtime)
+        rig.typeReadings(reading)
+        backspace(rig)
+        rig.typeReadings(["ㄓˋ"])
+        pick(rig, "置")
+        commit(rig)
+        runtime.learnedPhrases.waitForTesting()
+        XCTAssertEqual(runtime.learnedPhrases.entry(forTestingReading: chungchih, word: "重置")?.first, 1)
+    }
+
+    func testOffLearnsNothing() throws {
+        UserDefaults.standard.set(false, forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        let runtime = phraseRuntime()
+        fixedBuffer(runtime)
+        fixedBuffer(runtime)
+        XCTAssertNil(runtime.learnedPhrases.entry(forTestingReading: chungchih, word: "重置"))
+        XCTAssertEqual(plainBuffer(runtime).shown, "重製")
+    }
+}
+
+/// Sol r61 #1: 「編輯自動加入的詞」 opens learned-phrases.txt in her user phrase folder (next to data.txt). The folder is a
+/// temporary custom location here, so the test host's own folder is not touched.
+final class V34sPhraseFileTests: V33OptionsTestCase {
+    func testTheEditorItemOpensLearnedPhrasesNextToDataTxt() throws {
+        let folder = (NSTemporaryDirectory() as NSString).appendingPathComponent("v34s-folder-" + UUID().uuidString)
+        let useKey = "UseCustomUserPhraseLocation", locationKey = "CustomUserPhraseLocation"  // Preferences.swift
+        let savedUse = UserDefaults.standard.object(forKey: useKey)
+        let savedLocation = UserDefaults.standard.object(forKey: locationKey)
+        var opened: [String] = []
+        AppDelegate.userFileOpenerForTesting = { opened.append($0.path) }
+        defer {
+            AppDelegate.userFileOpenerForTesting = nil
+            for (key, value) in [(useKey, savedUse), (locationKey, savedLocation)] {
+                if let value = value {
+                    UserDefaults.standard.set(value, forKey: key)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: key)
+                }
+            }
+            Preferences.postUserPhraseLocationNotification()
+            try? FileManager.default.removeItem(atPath: folder)
+        }
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        Preferences.customUserPhraseLocation = folder
+        Preferences.useCustomUserPhraseLocation = true
+        let learned = (folder as NSString).appendingPathComponent("learned-phrases.txt")
+        XCTAssertEqual(LanguageModelManager.learnedPhrasesDataPathMcBopomofo, learned)
+        XCTAssertEqual(
+            (LanguageModelManager.userPhrasesDataPathMcBopomofo as NSString).deletingLastPathComponent, folder,
+            "the same folder as data.txt")
+
+        let controller = try makeController()
+        let menu = try XCTUnwrap(controller.menu())
+        let item = try XCTUnwrap(menu.items.first { $0.action == #selector(McBopomofoInputMethodController.openLearnedPhrases(_:)) })
+        XCTAssertEqual(item.title, NSLocalizedString("Edit Auto-Added Words", comment: ""))
+        XCTAssertTrue(item.target == nil || item.target === controller)
+        _ = controller.perform(item.action, with: item)
+        XCTAssertEqual(opened, [learned])
+        XCTAssertEqual(contents(learned), "", "created empty when it was not there")
+        XCTAssertEqual(posixMode(learned), 0o600)
+
+        let userItem = try XCTUnwrap(menu.items.first { $0.action == #selector(McBopomofoInputMethodController.openUserPhrases(_:)) })
+        _ = controller.perform(userItem.action, with: userItem)
+        XCTAssertEqual(opened.last, (folder as NSString).appendingPathComponent("data.txt"), "「編輯使用者詞彙」 still opens data.txt")
+
+        try "她的詞 ㄊㄚ-ㄉㄜ˙-ㄘˊ\n".write(toFile: learned, atomically: true, encoding: .utf8)
+        _ = controller.perform(item.action, with: item)
+        XCTAssertEqual(contents(learned), "她的詞 ㄊㄚ-ㄉㄜ˙-ㄘˊ\n", "an existing file is opened as it is")
+    }
+}
+
+/// A temporary user phrase folder (the custom location), so the test host's own folder is neither read for the test
+/// nor written; `restore()` puts the location back and reloads the user phrases from it.
+final class TemporaryUserPhraseFolder {
+    let path = (NSTemporaryDirectory() as NSString).appendingPathComponent("v34s-folder-" + UUID().uuidString)
+    private let keys = ["UseCustomUserPhraseLocation", "CustomUserPhraseLocation"]  // Preferences.swift
+    private let saved: [Any?]
+
+    init() throws {
+        saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    }
+
+    func file(_ name: String) -> String { (path as NSString).appendingPathComponent(name) }
+
+    func use() {
+        Preferences.customUserPhraseLocation = path
+        Preferences.useCustomUserPhraseLocation = true
+    }
+
+    func restore() {
+        for (key, value) in zip(keys, saved) {
+            if let value = value {
+                UserDefaults.standard.set(value, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        Preferences.postUserPhraseLocationNotification()
+        LanguageModelManager.loadUserPhrases(enableForPlainBopomofo: Preferences.enableUserPhrasesInPlainBopomofo)
+        LanguageModelManager.loadUserPhraseReplacement()
+        try? FileManager.default.removeItem(atPath: path)
+    }
+}
+
+/// Sol r62 #4: the user phrase folder also holds latency.log, corrections.jsonl and the learned json files; only a
+/// change of the user phrase files reloads the user phrases.
+final class V34sUserPhraseWatchTests: XCTestCase {
+    let names = [
+        "data.txt", "data-plain-bpmf.txt", "exclude-phrases.txt", "exclude-phrases-plain-bpmf.txt",
+        "phrases-replacement.txt", "learned-phrases.txt",
+    ]
+
+    func testOnlyTheUserPhraseFilesCount() throws {
+        let folder = try TemporaryUserPhraseFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder.path) }
+        try "甲乙 ㄐㄧㄚˇ-ㄧˇ\n".write(toFile: folder.file("data.txt"), atomically: true, encoding: .utf8)
+        try "".write(toFile: folder.file("exclude-phrases.txt"), atomically: true, encoding: .utf8)
+        let watch = UserPhraseFilesWatch(paths: names.map(folder.file))
+        XCTAssertFalse(watch.filesChanged())
+        for name in ["latency.log", "corrections.jsonl", "learned-picks.json", "learned-phrases.json", "learned-phrases.json.tmp"] {
+            try "x".write(toFile: folder.file(name), atomically: true, encoding: .utf8)
+            XCTAssertFalse(watch.filesChanged(), name)
+        }
+        let log = try XCTUnwrap(FileHandle(forWritingAtPath: folder.file("latency.log")))
+        log.seekToEndOfFile()
+        log.write(Data("more\n".utf8))
+        try log.close()
+        XCTAssertFalse(watch.filesChanged(), "a log appended to")
+        try "甲乙 ㄐㄧㄚˇ-ㄧˇ\n".write(toFile: folder.file("data.txt"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(watch.filesChanged(), "an editor's save of data.txt (a new file in its place)")
+        XCTAssertFalse(watch.filesChanged(), "once")
+        try "重置 ㄔㄨㄥˊ-ㄓˋ\n".write(toFile: folder.file("learned-phrases.txt"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(watch.filesChanged(), "learned-phrases.txt created")
+        let exclude = try XCTUnwrap(FileHandle(forWritingAtPath: folder.file("exclude-phrases.txt")))
+        exclude.write(Data("乙甲 ㄧˇ-ㄐㄧㄚˇ\n".utf8))
+        try exclude.close()
+        XCTAssertTrue(watch.filesChanged(), "written in place")
+        try "a b\n".write(toFile: folder.file("phrases-replacement.txt"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(watch.filesChanged())
+        try FileManager.default.removeItem(atPath: folder.file("data.txt"))
+        XCTAssertTrue(watch.filesChanged(), "removed")
+    }
+
+    // Sol r63: data.txt as a link (to a file in the folder or elsewhere): an edit of the file it points to counts.
+    func testAnEditBehindALinkCounts() throws {
+        let folder = try TemporaryUserPhraseFolder()
+        let elsewhere = (NSTemporaryDirectory() as NSString).appendingPathComponent("v34s-target-" + UUID().uuidString + ".txt")
+        defer {
+            try? FileManager.default.removeItem(atPath: folder.path)
+            try? FileManager.default.removeItem(atPath: elsewhere)
+        }
+        try "甲乙 ㄐㄧㄚˇ-ㄧˇ\n".write(toFile: folder.file("my-data.txt"), atomically: true, encoding: .utf8)
+        try "乙甲 ㄧˇ-ㄐㄧㄚˇ\n".write(toFile: elsewhere, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: folder.file("data.txt"), withDestinationPath: folder.file("my-data.txt"))
+        try FileManager.default.createSymbolicLink(atPath: folder.file("learned-phrases.txt"), withDestinationPath: elsewhere)
+        let watch = UserPhraseFilesWatch(paths: names.map(folder.file))
+        XCTAssertFalse(watch.filesChanged())
+        try "甲乙 ㄐㄧㄚˇ-ㄧˇ\n丙丁 ㄅㄧㄥˇ-ㄉㄧㄥ\n".write(toFile: folder.file("my-data.txt"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(watch.filesChanged(), "the file data.txt points to, saved")
+        XCTAssertFalse(watch.filesChanged())
+        let handle = try XCTUnwrap(FileHandle(forWritingAtPath: elsewhere))
+        handle.seekToEndOfFile()
+        handle.write(Data("丙丁 ㄅㄧㄥˇ-ㄉㄧㄥ\n".utf8))
+        try handle.close()
+        XCTAssertTrue(watch.filesChanged(), "a file outside the folder behind learned-phrases.txt, written in place")
+        try FileManager.default.removeItem(atPath: folder.file("data.txt"))
+        try FileManager.default.createSymbolicLink(atPath: folder.file("data.txt"), withDestinationPath: elsewhere)
+        XCTAssertTrue(watch.filesChanged(), "the link itself changed")
+    }
+
+    // The application's handler of the folder's events (and the real events of the folder, which arrive within ~1 s).
+    func testTheFolderEventsReloadOnlyForUserPhraseFiles() throws {
+        let appDelegate = try XCTUnwrap(NSApp.delegate as? AppDelegate)
+        let folder = try TemporaryUserPhraseFolder()
+        defer { folder.restore() }
+        try "甲乙 ㄐㄧㄚˇ-ㄧˇ\n".write(toFile: folder.file("data.txt"), atomically: true, encoding: .utf8)
+        folder.use()
+        appDelegate.updateUserPhrases()  // what the location change does
+        let before = AppDelegate.userPhraseFolderReloadsForTesting
+        for name in ["latency.log", "corrections.jsonl", "learned-picks.json", "learned-phrases.json"] {
+            try "x".write(toFile: folder.file(name), atomically: true, encoding: .utf8)
+        }
+        appDelegate.userPhraseFolderDidChange()
+        RunLoop.main.run(until: Date().addingTimeInterval(2.5))
+        XCTAssertEqual(AppDelegate.userPhraseFolderReloadsForTesting, before, "logs and json files reload nothing")
+        try "甲乙 ㄐㄧㄚˇ-ㄧˇ\n乙甲 ㄧˇ-ㄐㄧㄚˇ\n".write(toFile: folder.file("data.txt"), atomically: true, encoding: .utf8)
+        appDelegate.userPhraseFolderDidChange()
+        XCTAssertEqual(AppDelegate.userPhraseFolderReloadsForTesting, before + 1, "data.txt saved: reloaded")
+        RunLoop.main.run(until: Date().addingTimeInterval(2.5))
+        XCTAssertEqual(AppDelegate.userPhraseFolderReloadsForTesting, before + 1, "its own event finds nothing new")
+    }
+}
+
+/// Sol r62 #5: her protection is decided on what the walk shows: a replaced user phrase is protected, and an excluded
+/// one never protects the same text coming from another entry's replacement. The stock walk; a temporary folder.
+final class V34sProtectionTransformTests: V34rKeyHandlerCase {
+    var folder: TemporaryUserPhraseFolder?
+    var savedReplacement = false
+    var savedReplacementPreference: Any?
+    let replacementKey = "PhraseReplacementEnabled"  // Preferences.swift; a key handler takes the switch from it
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        UserDefaults.standard.set(false, forKey: "SlothELearnedPicksEnabled")
+        UserDefaults.standard.removeObject(forKey: SlothEUserPhrasesProtectedDefaultsKey)
+        savedReplacement = LanguageModelManager.phraseReplacementEnabled
+        savedReplacementPreference = UserDefaults.standard.object(forKey: replacementKey)
+        folder = try TemporaryUserPhraseFolder()
+    }
+
+    override func tearDownWithError() throws {
+        if let saved = savedReplacementPreference {
+            UserDefaults.standard.set(saved, forKey: replacementKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: replacementKey)
+        }
+        LanguageModelManager.phraseReplacementEnabled = savedReplacement
+        folder?.restore()
+        try super.tearDownWithError()
+    }
+
+    func load(data: String, exclude: String, replacement: String) throws {
+        let folder = try XCTUnwrap(self.folder)
+        try data.write(toFile: folder.file("data.txt"), atomically: true, encoding: .utf8)
+        try exclude.write(toFile: folder.file("exclude-phrases.txt"), atomically: true, encoding: .utf8)
+        try replacement.write(toFile: folder.file("phrases-replacement.txt"), atomically: true, encoding: .utf8)
+        folder.use()
+        LanguageModelManager.loadUserPhrases(enableForPlainBopomofo: false)
+        LanguageModelManager.loadUserPhraseReplacement()
+        UserDefaults.standard.set(true, forKey: replacementKey)
+        LanguageModelManager.phraseReplacementEnabled = true
+    }
+
+    func typed() -> (String, [String]) {
+        let rig = Rig(learningRuntime())
+        rig.typeReadings(["ㄔㄨㄥˊ", "ㄓˋ"])
+        return (rig.buffer, rig.handler.walkOverriddenForTesting)
+    }
+
+    func testAReplacedUserPhraseIsStillProtected() throws {
+        try load(data: "重置 ㄔㄨㄥˊ-ㄓˋ\n", exclude: "", replacement: "重置 重至\n")
+        let (shown, fixed) = typed()
+        XCTAssertEqual(shown, "重至")
+        XCTAssertEqual(fixed, ["重至"], "her phrase, as replaced, is kept from the decoder gate")
+    }
+
+    func testAnExcludedUserPhraseProtectsNothing() throws {
+        try load(data: "重置 ㄔㄨㄥˊ-ㄓˋ\n", exclude: "重置 ㄔㄨㄥˊ-ㄓˋ\n", replacement: "重製 重置\n")
+        let (shown, fixed) = typed()
+        XCTAssertEqual(shown, "重置", "the lexicon's 重製, replaced")
+        XCTAssertEqual(fixed, [], "her excluded 重置 does not make it hers")
+    }
+}
+
+// MARK: - v3.4s with the real models
+
+final class V34sPhraseModelTests: V34rKeyHandlerCase {
+    override var legacyDecoderGate: Bool { false }
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        UserDefaults.standard.removeObject(forKey: "SlothEPauseGateEnabled")
+        UserDefaults.standard.set(false, forKey: "SlothELearnedPicksEnabled")
+        UserDefaults.standard.removeObject(forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+    }
+
+    override func tearDownWithError() throws {
+        UserDefaults.standard.removeObject(forKey: SlothELearnedPhrasesEnabledDefaultsKey)
+        try super.tearDownWithError()
+    }
+
+    // A made-up neutral sentence, 我想把設定重置一下. Without the phrase the lexicon only has 重製 for ㄔㄨㄥˊ-ㄓˋ and the
+    // decoder keeps a lexicon word there; with 重置 temporary it is shown, its node is fixed, and the decoder pass that
+    // follows does not pin it back.
+    func testATemporaryPhraseSurvivesTheDecoder() throws {
+        let readings = ["ㄨㄛˇ", "ㄒㄧㄤˇ", "ㄅㄚˇ", "ㄕㄜˋ", "ㄉㄧㄥˋ", "ㄔㄨㄥˊ", "ㄓˋ", "ㄧˊ", "ㄒㄧㄚˋ"]
+        func typed(withPhrase: Bool) -> (String, [String]) {
+            let runtime = makeRuntime(logPath: latencyLog)
+            runtime.learnedPhrases.forgetAll()
+            runtime.learnedPhrases.waitForTesting()
+            if withPhrase {
+                runtime.learnedPhrases.noteFix(withReading: "ㄔㄨㄥˊ-ㄓˋ", word: "重置")
+                runtime.learnedPhrases.noteFix(withReading: "ㄔㄨㄥˊ-ㄓˋ", word: "重置")
+                runtime.learnedPhrases.waitForTesting()
+            }
+            let rig = Rig(runtime)
+            rig.typeReadings(readings)
+            rig.drain()
+            let out = (rig.buffer, rig.handler.phrasePinnedForTesting)
+            runtime.learnedPhrases.forgetAll()
+            runtime.learnedPhrases.waitForTesting()
+            return out
+        }
+        let plain = typed(withPhrase: false)
+        NSLog("V34S_MODEL without the phrase: %@", plain.0)
+        XCTAssertFalse(plain.0.contains("重置"), plain.0)
+        let learned = typed(withPhrase: true)
+        NSLog("V34S_MODEL with 重置 temporary: %@ pinned %@", learned.0, learned.1)
+        XCTAssertTrue(learned.0.contains("重置"), learned.0)
+        XCTAssertEqual(learned.1, ["重置"])
     }
 }

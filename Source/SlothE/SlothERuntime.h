@@ -101,6 +101,10 @@ FOUNDATION_EXPORT NSNotificationName const SlothEDiagnosticLogPreferenceDidChang
 /// Next to the latency log's folder in tests; the application's follows its bundle id like the correction log.
 /// No path (nothing learned, proposed or written) when the runtime has no log path.
 @property (readonly, nonatomic) SlothELearnedPicks *learnedPicks;
+/// v3.4s: auto-learned phrases (learned-phrases.json; hidden switches SlothELearnedPhrasesEnabled and
+/// SlothEUserPhrasesProtectedEnabled, default YES). The application promotes into learned-phrases.txt in its user phrase
+/// folder (never data.txt); a test host never, unless a test sets the path.
+@property (readonly, nonatomic) SlothELearnedPhrases *learnedPhrases;
 + (NSString *)learnedPicksPathForBundleIdentifier:(nullable NSString *)bundleID;
 /// v3.3b: YES while lines are written (needs a log path). Runtimes made with `initWithResourcePath:`
 /// start ON when they have a path (tests); the application's starts as the preference says. Turning it

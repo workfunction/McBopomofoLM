@@ -33,6 +33,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)loadUserPhraseReplacement;
 + (void)setupDataModelValueConverter;
 + (BOOL)checkIfUserLanguageModelFilesExist;
+/// McBopomofoLM v3.4s: creates the auto-added words file (empty, 0600, never through a link) if it is missing; YES
+/// when it is a regular file afterwards.
++ (BOOL)ensureLearnedPhrasesFileExists;
 
 + (BOOL)checkIfUserPhraseExist:(NSString *)userPhrase key:(NSString *)key NS_SWIFT_NAME(checkIfExist(userPhrase:key:));
 + (BOOL)writeUserPhrase:(NSString *)userPhrase;
@@ -46,6 +49,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (class, readonly, nonatomic) NSString *excludedPhrasesDataPathMcBopomofo;
 @property (class, readonly, nonatomic) NSString *excludedPhrasesDataPathPlainBopomofo;
 @property (class, readonly, nonatomic) NSString *phraseReplacementDataPathMcBopomofo;
+/// McBopomofoLM v3.4s: the auto-added words (learned-phrases.txt, in the same folder as data.txt).
+@property (class, readonly, nonatomic) NSString *learnedPhrasesDataPathMcBopomofo;
 @property (class, assign, nonatomic) BOOL phraseReplacementEnabled;
 
 @end
@@ -56,6 +61,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Tests: forget every pick the user override model has observed (it is process-wide, so an earlier test's
 /// picks would otherwise change later tests' walks).
 + (void)resetUserOverrideModelForTesting;
+/// Tests: load the auto-added words of the McBopomofo model from this file (nil: none).
++ (void)loadLearnedPhrasesForTesting:(nullable NSString *)path;
 @end
 
 @interface LanguageModelManager ()

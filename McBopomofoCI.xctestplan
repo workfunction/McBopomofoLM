@@ -41,6 +41,7 @@
         "V34rNextFallbackModelTests",
         "V34rANERefusalModelTests",
         "V34rANERefusalStartupBench",
+        "V34sPhraseModelTests",
         "SlothEDecoderTests\/testDecoderScoresMatchCoreMLReference",
         "SlothEDecoderTests\/testDecoderPinKeepsTheTaiwanFormOfChang4",
         "SlothEDecoderTests\/testEnginePathMatchesWalk2AprimeWithTheSameCoreMLModels",

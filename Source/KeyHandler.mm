@@ -113,6 +113,17 @@ struct LearnedSpan {
     std::string value;
     std::weak_ptr<Formosa::Gramambular2::ReadingGrid::Node> node;
     bool owned = true;  // the store's until she picks on that node (Sol r54): only owned nodes are released
+    bool temporary = false;  // v3.4s phrases: a temporary learned phrase (else her own user phrase)
+};
+
+// v3.4s: what a committed buffer reports to the learned phrases (kind: 0 a word she fixed, 1 a temporary phrase kept,
+// 2 a temporary phrase changed away), with where its text was in the walk.
+struct PhraseNote {
+    int kind = 0;
+    std::string reading;
+    std::string word;
+    size_t charStart = 0;
+    size_t charLen = 0;
 };
 
 // v3.4r: what a buffer teaches if it is committed: a pick of `value` on `reading`, where the text was in the walk.
@@ -257,6 +268,12 @@ static std::vector<size_t> LearnedCharStarts(const Formosa::Gramambular2::Readin
     std::vector<McBopomofoSlothE::LearnedNote> _learnedCommitNotes;
     std::vector<std::string> _learnedCommitChars;  // the walk text they refer to, as chars
     BOOL _learnedCaptured;                         // this buffer's notes were taken already
+    // v3.4s learned phrases (SlothELearnedPhrases), this buffer only
+    std::vector<McBopomofoSlothE::LearnedSpan> _phraseApplied;   // nodes fixed as a user or temporary phrase
+    std::vector<std::weak_ptr<Formosa::Gramambular2::ReadingGrid::Node>> _phrasePicked;  // one-char nodes she picked
+    std::vector<std::pair<size_t, std::pair<std::string, std::string>>> _phraseDeleted;  // backspace: (pos, (reading, char))
+    std::vector<McBopomofoSlothE::PhraseNote> _phraseCommitNotes;
+    uint64_t _phraseLMVersion;                     // the phrases store version the language model has (0 = none)
     std::shared_ptr<const McBopomofoSlothE::DecoderTrace> _corrTrace;  // the decoder requests of the last applied pass ...
     std::vector<std::string> _corrTraceReadings;                        // ... for these readings
     NSString *_corrPickWindow;                // the selection being applied (nil = candidate window)
@@ -343,6 +360,8 @@ static std::vector<size_t> LearnedCharStarts(const Formosa::Gramambular2::Readin
     self = [super init];
     if (self) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(_learnedReleaseOverrides:) name:SlothELearnedPicksDidReleaseNotification object:nil];  // v3.4r
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(_phrasesDidPromote:) name:SlothELearnedPhrasesDidPromoteNotification object:nil];  // v3.4s
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(_phrasesReleaseOverrides:) name:SlothELearnedPhrasesDidReleaseNotification object:nil];  // v3.4s (Sol r61)
         _bpmfReadingBuffer = new Formosa::Mandarin::BopomofoReadingBuffer(Formosa::Mandarin::BopomofoKeyboardLayout::StandardLayout());
 
         // create the lattice builder
@@ -429,6 +448,7 @@ static std::vector<size_t> LearnedCharStarts(const Formosa::Gramambular2::Readin
         [self _corrNotePickBefore:corrBefore reading:reading value:value actualCursor:actualCursor];
     }
     [self _learnedNotePickWithValue:value previousWalk:prevWalk actualCursor:actualCursor];
+    [self _phrasesNotePickAt:actualCursor];  // v3.4s
 
     // Update the user override model if warranted.
     size_t accumulatedCursor = 0;
@@ -562,6 +582,9 @@ static std::vector<size_t> LearnedCharStarts(const Formosa::Gramambular2::Readin
     _grid->clear();
     _learnedApplied.clear();
     _learnedPending.clear();
+    _phraseApplied.clear();
+    _phrasePicked.clear();
+    _phraseDeleted.clear();
     _learnedCaptured = NO;
     _latestWalk = Formosa::Gramambular2::ReadingGrid::WalkResult {};
     ++_slothGeneration;
@@ -631,6 +654,7 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
     _slothKeyStart = start;
     _learnedCommitNotes.clear();  // v3.4r: notes of a buffer cleared without a commit (Esc) end with that key
     _learnedCommitChars.clear();
+    _phraseCommitNotes.clear();
     [self _slothEPauseKeyArrived];
     InputState *state = inState;
     // McBopomofoLM: in the plain composing state, bring the in-walk result for
@@ -928,6 +952,7 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
             return YES;
         }
 
+        [self _phrasesSyncLanguageModel];  // v3.4s
         _grid->insertReading(reading);
         [self _walk];
 
@@ -943,6 +968,9 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
                 [self _walk];
             }
             if ([self _learnedApply]) {  // v3.4r: remembered picks, after the user-override model
+                [self _walk];
+            }
+            if ([self _phrasesApply]) {  // v3.4s: user and temporary phrases kept from the decoder gate
                 [self _walk];
             }
         }
@@ -1501,6 +1529,7 @@ static BOOL SlothEIsKeypadLiteral(UniChar c)
     } else if (_bpmfReadingBuffer->isEmpty()) {
         if (_grid->cursor()) {
             [self _corrNoteDeleteKey:@"backspace" position:_grid->cursor() - 1];  // v3.4q
+            [self _phrasesNoteBackspaceAt:_grid->cursor() - 1];  // v3.4s
             _grid->deleteReadingBeforeCursor();
             [self _walk];
         } else {
@@ -5154,6 +5183,11 @@ static const McBopomofoSlothE::CorrNode *CorrNodeAt(const McBopomofoSlothE::Corr
             a.owned = false;
         }
     }
+    for (auto &a : _phraseApplied) {
+        if (a.node.lock() == *it) {
+            a.owned = false;  // v3.4s: her pick on a phrase node is hers
+        }
+    }
 }
 
 // A candidate-window pick, just applied: kept for this buffer only; it is reported if the buffer is committed with
@@ -5263,6 +5297,7 @@ static const McBopomofoSlothE::CorrNode *CorrNodeAt(const McBopomofoSlothE::Corr
     }
     _learnedCaptured = YES;
     _learnedCommitNotes = [self _learnedNotesForBuffer];
+    _phraseCommitNotes = [self _phraseNotesForBuffer];  // v3.4s
     _learnedCommitChars = McBopomofoSlothE::Utf8Chars(McBopomofoSlothE::WalkText(_latestWalk));
 }
 
@@ -5274,10 +5309,11 @@ static const McBopomofoSlothE::CorrNode *CorrNodeAt(const McBopomofoSlothE::Corr
 {
     std::vector<McBopomofoSlothE::LearnedNote> notes;
     notes.swap(_learnedCommitNotes);
+    std::vector<McBopomofoSlothE::PhraseNote> phraseNotes;  // v3.4s
+    phraseNotes.swap(_phraseCommitNotes);
     std::vector<std::string> shown;
     shown.swap(_learnedCommitChars);
-    SlothELearnedPicks *picks = _slothERuntime.learnedPicks;
-    if (notes.empty() || text.empty() || picks == nil) {
+    if ((notes.empty() && phraseNotes.empty()) || text.empty()) {
         return;
     }
     std::vector<std::string> committed = McBopomofoSlothE::Utf8Chars(text);
@@ -5289,9 +5325,54 @@ static const McBopomofoSlothE::CorrNode *CorrNodeAt(const McBopomofoSlothE::Corr
     while (tail < shown.size() - head && tail < committed.size() - head && shown[shown.size() - 1 - tail] == committed[committed.size() - 1 - tail]) {
         ++tail;
     }
+    auto inPlace = [&](size_t charStart, size_t charLen) {
+        return charStart + charLen <= head || charStart >= shown.size() - tail;
+    };
+    SlothELearnedPicks *picks = _slothERuntime.learnedPicks;
     for (const auto &n : notes) {
-        if (n.charStart + n.charLen <= head || n.charStart >= shown.size() - tail) {
+        if (picks != nil && inPlace(n.charStart, n.charLen)) {
             [picks notePickWithReading:@(n.reading.c_str()) value:@(n.value.c_str())];
+        }
+    }
+    SlothELearnedPhrases *phrases = _slothERuntime.learnedPhrases;
+    if (phrases == nil || phraseNotes.empty()) {
+        return;
+    }
+    // Sol r61: each temporary phrase counts once per buffer, and every change in the buffer comes before any use: a
+    // buffer that keeps it somewhere and changes it elsewhere is a change (a change outside the committed part of the
+    // text is not reported, but it still takes the use away). Changes go first, then uses, then her fixes.
+    struct Verdict {
+        bool changedInPlace = false;
+        bool changed = false;
+        bool keptInPlace = false;
+    };
+    std::map<std::pair<std::string, std::string>, Verdict> verdicts;
+    for (const auto &n : phraseNotes) {
+        if (n.kind == 0) {
+            continue;
+        }
+        Verdict &v = verdicts[{n.reading, n.word}];
+        bool here = inPlace(n.charStart, n.charLen);
+        if (n.kind == 2) {
+            v.changed = true;
+            v.changedInPlace = v.changedInPlace || here;
+        } else {
+            v.keptInPlace = v.keptInPlace || here;
+        }
+    }
+    for (const auto &[key, v] : verdicts) {
+        if (v.changedInPlace) {
+            [phrases noteChangeWithReading:@(key.first.c_str()) word:@(key.second.c_str())];
+        }
+    }
+    for (const auto &[key, v] : verdicts) {
+        if (!v.changed && v.keptInPlace) {
+            [phrases noteUseWithReading:@(key.first.c_str()) word:@(key.second.c_str())];
+        }
+    }
+    for (const auto &n : phraseNotes) {
+        if (n.kind == 0 && inPlace(n.charStart, n.charLen)) {
+            [phrases noteFixWithReading:@(n.reading.c_str()) word:@(n.word.c_str())];
         }
     }
 }
@@ -5321,6 +5402,296 @@ static const McBopomofoSlothE::CorrNode *CorrNodeAt(const McBopomofoSlothE::Corr
     id<KeyHandlerDelegate> delegate = _delegate;
     if (McBopomofoSlothE::WalkText(_latestWalk) != before && [delegate respondsToSelector:@selector(keyHandlerCanRefreshComposingBuffer:)] && [delegate keyHandlerCanRefreshComposingBuffer:self] && [delegate respondsToSelector:@selector(keyHandler:didRefreshComposingBufferWithState:)]) {
         [delegate keyHandler:self didRefreshComposingBufferWithState:[self buildInputtingState]];
+    }
+}
+
+#pragma mark - v3.4s learned phrases (SlothELearnedPhrases)
+
+namespace {
+// Closed-class chars (lab/corrlog/missing_words.py EDGE): a word is not cut through them.
+bool PhraseEdgeChar(const std::string &ch)
+{
+    static const std::set<std::string> kEdge = [] {
+        std::vector<std::string> cs = McBopomofoSlothE::Utf8Chars("我你妳他她它們的了在是也都很要會有再這那每就還把被給說啦耶嗎呢吧喔哦啊呀過著得地個又才而跟和與或太更最不沒別");
+        return std::set<std::string>(cs.begin(), cs.end());
+    }();
+    return kEdge.count(ch) > 0;
+}
+
+// One CJK ideograph (3-byte UTF-8 from U+3400).
+bool PhraseCJKChar(const std::string &ch)
+{
+    return ch.size() == 3 && static_cast<unsigned char>(ch[0]) >= 0xE3 && static_cast<unsigned char>(ch[0]) <= 0xE9;
+}
+}  // namespace
+
+// The language model gets the store's temporary phrases when they changed (cheap version check per reading); the
+// nodes fixed for a phrase that is not temporary any more are released then (Sol r62).
+- (void)_phrasesSyncLanguageModel
+{
+    SlothELearnedPhrases *phrases = _slothERuntime.learnedPhrases;
+    if (_languageModel == nullptr || _inputMode == InputModePlainBopomofo) {
+        return;
+    }
+    uint64_t version = phrases != nil ? phrases.version + 1 : 0;
+    if (version == _phraseLMVersion) {
+        return;
+    }
+    _phraseLMVersion = version;
+    auto map = std::make_shared<McBopomofo::McBopomofoLM::TemporaryPhrases>();
+    NSArray<NSArray<NSString *> *> *list = phrases.temporaryPhrases;  // held for the loop (Sol r61)
+    for (NSArray<NSString *> *p in list) {
+        (*map)[p[0].UTF8String].push_back(p[1].UTF8String);
+    }
+    _languageModel->setTemporaryPhrases(map);
+    // Sol r62: a node fixed for a temporary phrase that is not one any more (expired, dropped, promoted) is released
+    // here, before the reading is inserted and the walk runs: the decoder gate may revise it again. Her picks stay.
+    // (A permanent phrase is fixed again as her own by _phrasesApply once the user phrases are reloaded.) Sol r63,
+    // accepted: the grid's nodes keep the unigrams they were built with, so an expired phrase can stay a candidate,
+    // and even the shown word, in the buffer that was open when it expired; it is no longer fixed there.
+    for (auto it = _phraseApplied.begin(); it != _phraseApplied.end();) {
+        if (!it->temporary || [phrases isTemporaryReading:@(it->reading.c_str()) word:@(it->value.c_str())]) {
+            ++it;
+            continue;
+        }
+        auto node = it->node.lock();
+        if (it->owned && node != nullptr && node->isOverridden() && node->value() == it->value) {
+            node->reset();
+        }
+        it = _phraseApplied.erase(it);
+    }
+}
+
+// After a reading is inserted (and the remembered picks had their turn): every multi-syllable walk node that nobody
+// fixed and that shows her user phrase (switch SlothEUserPhrasesProtectedEnabled) or a temporary phrase (switch
+// SlothELearnedPhrasesEnabled) is fixed like a remembered pick, so the decoder gate makes no request for it.
+- (BOOL)_phrasesApply
+{
+    SlothELearnedPhrases *phrases = _slothERuntime.learnedPhrases;
+    if (phrases == nil || _languageModel == nullptr || _inputMode == InputModePlainBopomofo) {
+        return NO;
+    }
+    BOOL temporaries = phrases.enabled;
+    BOOL mine = phrases.protectsUserPhrases;
+    if (!temporaries && !mine) {
+        return NO;
+    }
+    BOOL changed = NO;
+    std::vector<Formosa::Gramambular2::ReadingGrid::NodePtr> nodes = _latestWalk.nodes;
+    size_t pos = 0;
+    for (const auto &node : nodes) {
+        size_t start = pos;
+        size_t len = node->spanningLength();
+        pos += len;
+        const std::string reading = node->reading();
+        if (len < 2 || node->isOverridden() || reading.empty() || reading[0] == '_') {
+            continue;
+        }
+        const std::string value = node->value();
+        bool temporary = false;
+        if (!_languageModel->isUserPhrase(reading, value, &temporary)) {
+            continue;
+        }
+        // the language model's temporary set is the store's of this key (synced right before the insert, which also
+        // drops an expired phrase: Sol r61/r62); `value` is what the walk shows, so a replaced or converted phrase
+        // counts too (Sol r62)
+        if (!(temporary ? temporaries : mine)) {
+            continue;
+        }
+        Formosa::Gramambular2::ReadingGrid::Candidate candidate(reading, value);
+        if (!_grid->overrideCandidate(start, candidate, Formosa::Gramambular2::ReadingGrid::Node::OverrideType::kOverrideValueWithScoreFromTopUnigram)) {
+            continue;
+        }
+        auto pinned = _grid->findInSpan(start, [&reading](const Formosa::Gramambular2::ReadingGrid::NodePtr &n) {
+            return n->isOverridden() && n->reading() == reading;
+        });
+        if (pinned.has_value()) {
+            _phraseApplied.push_back(McBopomofoSlothE::LearnedSpan {start, len, reading, value, *pinned, true, temporary});
+        }
+        changed = YES;
+    }
+    return changed;
+}
+
+// A window pick (not Tab, not the typo window) that left a one-char node: a char she fixed.
+- (void)_phrasesNotePickAt:(size_t)actualCursor
+{
+    if (_learnedSkipPick || _inputMode == InputModePlainBopomofo) {
+        return;
+    }
+    size_t end = 0;
+    auto it = _latestWalk.findNodeAt(actualCursor, &end);
+    if (it != _latestWalk.nodes.cend() && (*it)->spanningLength() == 1) {
+        _phrasePicked.push_back(*it);
+    }
+}
+
+// Backspace is about to remove the reading at `position`: if the same reading is typed again with another char, she
+// retyped a homophone (an in-buffer fix).
+- (void)_phrasesNoteBackspaceAt:(size_t)position
+{
+    const std::vector<std::string> &readings = _grid->readings();
+    std::string text = LearnedWalkText(_latestWalk, position, 1);
+    if (position < readings.size() && !text.empty()) {
+        _phraseDeleted.push_back({position, {readings[position], text}});
+    }
+}
+
+// What the buffer on screen reports to the learned phrases if it is committed now:
+//  - a word she fixed: the run of one-char CJK nodes holding a char she fixed, closed-class chars trimmed from its ends,
+//    2-4 chars with none inside, that no lexicon, user or temporary phrase has;
+//  - each temporary phrase applied in this buffer, kept (a use) or changed away, one note per place (the commit
+//    counts each phrase once: Sol r61).
+- (std::vector<McBopomofoSlothE::PhraseNote>)_phraseNotesForBuffer
+{
+    std::vector<McBopomofoSlothE::PhraseNote> notes;
+    SlothELearnedPhrases *phrases = _slothERuntime.learnedPhrases;
+    if (phrases == nil || !phrases.enabled || _languageModel == nullptr || _inputMode == InputModePlainBopomofo) {
+        return notes;
+    }
+    const std::vector<std::string> &readings = _grid->readings();
+    size_t n = readings.size();
+    std::map<const Formosa::Gramambular2::ReadingGrid::Node *, size_t> startOf;
+    std::vector<std::string> one(n);  // the char of a one-char CJK node at that position, else ""
+    size_t pos = 0;
+    for (const auto &node : _latestWalk.nodes) {
+        startOf[node.get()] = pos;
+        if (node->spanningLength() == 1 && pos < n && !node->reading().empty() && node->reading()[0] != '_' && PhraseCJKChar(node->value())) {
+            one[pos] = node->value();
+        }
+        pos += node->spanningLength();
+    }
+    std::vector<size_t> charStarts = LearnedCharStarts(_latestWalk);
+    std::set<size_t> fixed;
+    for (const auto &w : _phrasePicked) {
+        auto node = w.lock();
+        auto at = node != nullptr ? startOf.find(node.get()) : startOf.end();
+        if (at != startOf.end() && node->isOverridden()) {
+            fixed.insert(at->second);
+        }
+    }
+    for (const auto &d : _phraseDeleted) {
+        if (d.first < n && readings[d.first] == d.second.first && !one[d.first].empty() && one[d.first] != d.second.second) {
+            fixed.insert(d.first);
+        }
+    }
+    std::set<std::pair<std::string, std::string>> seen;
+    for (size_t p : fixed) {
+        if (p >= n || one[p].empty()) {
+            continue;
+        }
+        size_t s = p;
+        size_t e = p + 1;
+        while (s > 0 && !one[s - 1].empty()) --s;
+        while (e < n && !one[e].empty()) ++e;
+        while (s < p && PhraseEdgeChar(one[s])) ++s;
+        while (e - 1 > p && PhraseEdgeChar(one[e - 1])) --e;
+        if (e - s < 2 || e - s > 4 || s >= charStarts.size() || charStarts[s] == std::string::npos) {
+            continue;
+        }
+        std::string word;
+        std::string reading;
+        bool edge = false;
+        for (size_t i = s; i < e; ++i) {
+            edge = edge || PhraseEdgeChar(one[i]);
+            word += one[i];
+            reading += (i > s ? _grid->readingSeparator() : std::string()) + readings[i];
+        }
+        if (edge || !seen.insert({reading, word}).second) {
+            continue;
+        }
+        bool known = false;
+        for (const auto &u : _languageModel->getUnigrams(reading)) {
+            known = known || u.value() == word;
+        }
+        if (!known) {
+            notes.push_back(McBopomofoSlothE::PhraseNote {0, reading, word, charStarts[s], e - s});
+        }
+    }
+    for (const auto &a : _phraseApplied) {
+        if (!a.temporary) {
+            continue;
+        }
+        size_t start = [self _learnedCurrentStartOf:a walkStarts:startOf];
+        std::string text = start != std::string::npos ? LearnedWalkText(_latestWalk, start, a.len) : std::string();
+        if (text.empty() || start >= charStarts.size() || charStarts[start] == std::string::npos) {
+            continue;
+        }
+        notes.push_back(McBopomofoSlothE::PhraseNote {text == a.value ? 1 : 2, a.reading, a.value, charStarts[start], a.len});
+    }
+    return notes;
+}
+
+- (NSArray<NSString *> *)phrasePinnedForTesting
+{
+    NSMutableArray *out = [NSMutableArray array];
+    for (const auto &a : _phraseApplied) {
+        auto node = a.node.lock();
+        if (node != nullptr && node->isOverridden() && node->value() == a.value) {
+            [out addObject:@(a.value.c_str())];
+        }
+    }
+    return out;
+}
+
+- (NSArray<NSString *> *)walkOverriddenForTesting
+{
+    NSMutableArray *out = [NSMutableArray array];
+    for (const auto &node : _latestWalk.nodes) {
+        if (node->isOverridden()) {
+            [out addObject:@(node->value().c_str())];
+        }
+    }
+    return out;
+}
+
+// Sol r61: a switch went off or the temporary phrases were forgotten: the nodes fixed for that kind (temporary phrases,
+// or her own user phrases) that the store still owns go back to the model's choice (no longer kept from the decoder
+// gate), and the walk and the pipeline run again; nodes she picked stay (the learned-picks pattern, Sol r53/r54).
+- (void)_phrasesReleaseOverrides:(NSNotification *)note
+{
+    if (note.object != _slothERuntime.learnedPhrases || _phraseApplied.empty()) {
+        return;
+    }
+    BOOL temporaries = [note.userInfo[SlothELearnedPhrasesReleaseTemporaryKey] boolValue];
+    BOOL mine = [note.userInfo[SlothELearnedPhrasesReleaseUserPhrasesKey] boolValue];
+    std::string before = McBopomofoSlothE::WalkText(_latestWalk);
+    BOOL changed = NO;
+    std::vector<McBopomofoSlothE::LearnedSpan> kept;
+    for (const auto &a : _phraseApplied) {
+        if (!(a.temporary ? temporaries : mine)) {
+            kept.push_back(a);
+            continue;
+        }
+        auto node = a.node.lock();
+        if (a.owned && node != nullptr && node->isOverridden() && node->value() == a.value) {
+            node->reset();
+            changed = YES;
+        }
+    }
+    _phraseApplied.swap(kept);
+    if (temporaries) {
+        [self _phrasesSyncLanguageModel];  // new nodes no longer get them
+    }
+    if (!changed || _grid->length() == 0) {
+        return;
+    }
+    [self _walk];  // a new generation: the pipeline runs for the released grid
+    id<KeyHandlerDelegate> delegate = _delegate;
+    if (McBopomofoSlothE::WalkText(_latestWalk) != before && [delegate respondsToSelector:@selector(keyHandlerCanRefreshComposingBuffer:)] && [delegate keyHandlerCanRefreshComposingBuffer:self] && [delegate respondsToSelector:@selector(keyHandler:didRefreshComposingBufferWithState:)]) {
+        [delegate keyHandler:self didRefreshComposingBufferWithState:[self buildInputtingState]];
+    }
+}
+
+// A phrase went into the auto-added words file: reload the user phrases, as the editor's save does.
+- (void)_phrasesDidPromote:(NSNotification *)note
+{
+    if (note.object != _slothERuntime.learnedPhrases) {
+        return;
+    }
+    id<KeyHandlerDelegate> delegate = _delegate;
+    if ([delegate respondsToSelector:@selector(keyHandlerDidRequestReloadLanguageModel:)]) {
+        [delegate keyHandlerDidRequestReloadLanguageModel:self];
     }
 }
 

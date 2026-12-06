@@ -176,10 +176,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NonModalAlertWindowControlle
     private var updateNextStepURL: URL?
     #endif
     private var fsStreamHelper: FSEventStreamHelper?
+    /// McBopomofoLM v3.4s (Sol r62): what the user phrase files looked like at the last load.
+    private var userPhraseFiles: UserPhraseFilesWatch?
+    /// Tests: user phrase reloads done for a change in the folder.
+    static var userPhraseFolderReloadsForTesting = 0
     private var serviceProvider = ServiceProvider()
     private var serviceProviderHelper = ServiceProviderInputHelper()
 
     func updateUserPhrases() {
+        userPhraseFiles = UserPhraseFilesWatch(paths: UserPhraseFilesWatch.userPhraseFilePaths())
         LanguageModelManager.loadUserPhrases(
             enableForPlainBopomofo: Preferences.enableUserPhrasesInPlainBopomofo)
         LanguageModelManager.loadUserPhraseReplacement()
@@ -342,14 +347,84 @@ class AppDelegate: NSObject, NSApplicationDelegate, NonModalAlertWindowControlle
 extension AppDelegate: FSEventStreamHelperDelegate {
     func helper(_ helper: FSEventStreamHelper, didReceive events: [FSEventStreamHelper.Event]) {
         DispatchQueue.main.async {
-            LanguageModelManager.loadUserPhrases(
-                enableForPlainBopomofo: Preferences.enableUserPhrasesInPlainBopomofo)
-            LanguageModelManager.loadUserPhraseReplacement()
+            self.userPhraseFolderDidChange()
         }
+    }
+
+    /// Main thread. McBopomofoLM v3.4s (Sol r62): the folder also holds latency.log, corrections.jsonl and the
+    /// learned json files, written as she types; only a change of a file the user phrases are read from reloads them.
+    func userPhraseFolderDidChange() {
+        if let files = userPhraseFiles, !files.filesChanged() {
+            return
+        }
+        Self.userPhraseFolderReloadsForTesting += 1
+        LanguageModelManager.loadUserPhrases(
+            enableForPlainBopomofo: Preferences.enableUserPhrasesInPlainBopomofo)
+        LanguageModelManager.loadUserPhraseReplacement()
+    }
+}
+
+/// McBopomofoLM v3.4s (Sol r62): the user phrase files of the folder (data.txt, learned-phrases.txt, the exclude
+/// files, phrases-replacement.txt), each as lstat sees it (none, or device, inode, size and mtime) and, Sol r63, as stat
+/// sees it, so a link and an edit of the file it points to both count (the loader follows the link). The folder's
+/// FSEvents report only the folder, so a batch reloads the user phrases only if one of these changed since the last
+/// look. An editor's save replaces the inode or changes the size or mtime; a log written next to them changes nothing
+/// here.
+final class UserPhraseFilesWatch {
+    struct Stamp: Equatable {
+        var exists = false
+        var device: Int64 = 0
+        var inode: UInt64 = 0
+        var size: Int64 = 0
+        var seconds: Int = 0
+        var nanoseconds: Int = 0
+    }
+
+    static func userPhraseFilePaths() -> [String] {
+        [
+            LanguageModelManager.userPhrasesDataPathMcBopomofo, LanguageModelManager.userPhrasesDataPathPlainBopomofo,
+            LanguageModelManager.excludedPhrasesDataPathMcBopomofo,
+            LanguageModelManager.excludedPhrasesDataPathPlainBopomofo,
+            LanguageModelManager.phraseReplacementDataPathMcBopomofo,
+            LanguageModelManager.learnedPhrasesDataPathMcBopomofo,
+        ]
+    }
+
+    let paths: [String]
+    private var stamps: [[Stamp]]
+
+    init(paths: [String]) {
+        self.paths = paths
+        stamps = paths.map(Self.stamps)
+    }
+
+    /// Whether a file changed since the last call (or since init); the new state is remembered.
+    func filesChanged() -> Bool {
+        let now = paths.map(Self.stamps)
+        defer { stamps = now }
+        return now != stamps
+    }
+
+    /// The path itself (lstat) and what it leads to (stat).
+    private static func stamps(_ path: String) -> [Stamp] {
+        [stamp(path, followingLinks: false), stamp(path, followingLinks: true)]
+    }
+
+    private static func stamp(_ path: String, followingLinks: Bool) -> Stamp {
+        var st = stat()
+        guard (followingLinks ? stat(path, &st) : lstat(path, &st)) == 0 else {
+            return Stamp()
+        }
+        return Stamp(
+            exists: true, device: Int64(st.st_dev), inode: UInt64(st.st_ino), size: Int64(st.st_size),
+            seconds: Int(st.st_mtimespec.tv_sec), nanoseconds: Int(st.st_mtimespec.tv_nsec))
     }
 }
 
 extension AppDelegate {
+    /// Tests: called with the file instead of opening it in the editor.
+    static var userFileOpenerForTesting: ((URL) -> Void)?
+
     private func open(userFileAt path: String) {
         func checkIfUserFilesExist() -> Bool {
             if !LanguageModelManager.checkIfUserLanguageModelFilesExist() {
@@ -370,6 +445,10 @@ extension AppDelegate {
             return
         }
         let url = URL(fileURLWithPath: path)
+        if let opener = Self.userFileOpenerForTesting {
+            opener(url)
+            return
+        }
         NSWorkspace.shared.open(url)
     }
 
@@ -379,6 +458,14 @@ extension AppDelegate {
 
     @objc func openUserPhrasesPlainBopomofo(_ sender: Any?) {
         open(userFileAt: LanguageModelManager.userPhrasesDataPathPlainBopomofo)
+    }
+
+    /// v3.4s: learned-phrases.txt, created (empty) if it is not there yet; a change reloads it with data.txt.
+    @objc func openLearnedPhrases(_ sender: Any?) {
+        guard LanguageModelManager.ensureLearnedPhrasesFileExists() else {
+            return
+        }
+        open(userFileAt: LanguageModelManager.learnedPhrasesDataPathMcBopomofo)
     }
 
     @objc func openExcludedPhrasesPlainBopomofo(_ sender: Any?) {

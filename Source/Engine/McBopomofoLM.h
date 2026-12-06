@@ -26,7 +26,9 @@
 
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -84,6 +86,11 @@ class McBopomofoLM : public Formosa::Gramambular2::LanguageModel {
 
   // Loads (or reloads if already loaded) the phrase replacement mapping file.
   void loadPhraseReplacementMap(const char* phraseReplacementPath);
+
+  // McBopomofoLM v3.4s (Sol r61): the auto-added words (learned-phrases.txt next to data.txt, user-phrase format),
+  // loaded (or reloaded) as a second user phrase file with the same score. nullptr unloads it. A missing file is
+  // empty.
+  void loadLearnedPhrases(const char* learnedPhrasesDataPath);
 
   // Returns a list of unigrams for the reading. For example, if the reading is
   // "ㄇㄚ", the return may be [unigram("嗎"), unigram("媽") and so on.
@@ -143,6 +150,14 @@ class McBopomofoLM : public Formosa::Gramambular2::LanguageModel {
   // excluded phrases, or phrase replacements), if any.
   std::vector<UserFileIssue> getUserFileIssues() const;
 
+  // McBopomofoLM v3.4s: temporary learned phrases (reading -> values), merged like user phrases (score 0) for
+  // multi-syllable readings. Replaces the whole set; thread-safe.
+  using TemporaryPhrases = std::map<std::string, std::vector<std::string>>;
+  void setTemporaryPhrases(std::shared_ptr<const TemporaryPhrases> phrases);
+  // Is `value` a user phrase (data.txt or learned-phrases.txt) or a temporary phrase for `key`? `temporary` tells
+  // which.
+  bool isUserPhrase(const std::string& key, const std::string& value, bool* temporary);
+
  protected:
   // Filters and converts the input unigrams and returns a new list of unigrams.
   // Unigrams whose values are found in `excludedValues` are removed, and the
@@ -157,11 +172,16 @@ class McBopomofoLM : public Formosa::Gramambular2::LanguageModel {
   ParselessLM languageModel_;
   UserPhrasesLM userPhrases_;
   UserPhrasesLM excludedPhrases_;
+  UserPhrasesLM learnedPhrases_;  // v3.4s: learned-phrases.txt
+  mutable std::mutex temporaryMutex_;
+  std::shared_ptr<const TemporaryPhrases> temporaryPhrases_;
+  std::shared_ptr<const TemporaryPhrases> temporaryPhrases() const;
   PhraseReplacementMap phraseReplacement_;
   AssociatedPhrasesV2 associatedPhrasesV2_;
 
   std::optional<std::filesystem::path> userPhrasesDataPath_;
   std::optional<std::filesystem::path> excludedPhrasesDataPath_;
+  std::optional<std::filesystem::path> learnedPhrasesDataPath_;
   std::optional<std::filesystem::path> phraseReplacementPath_;
 
   bool phraseReplacementEnabled_ = false;

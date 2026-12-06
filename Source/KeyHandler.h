@@ -134,6 +134,10 @@ extern InputMode InputModePlainBopomofo;
 /// Tests: the carried text, the caret position the next buffer is expected at (NSNotFound = unknown), and the
 /// printable keys left to the app in the Empty state since the last C line (v3.2e F2).
 @property (nonatomic, readonly) NSString *slothECarriedTextForTesting;
+/// v3.4s: the words of the buffer's walk nodes fixed as a user or temporary phrase (kept from the decoder gate).
+@property (nonatomic, readonly) NSArray<NSString *> *phrasePinnedForTesting;
+/// Tests: the words of the walk nodes that are overridden now (a pick, a remembered pick or a fixed phrase).
+@property (nonatomic, readonly) NSArray<NSString *> *walkOverriddenForTesting;
 @property (assign, nonatomic, readonly) NSInteger slothEExpectedLocationForTesting;
 @property (assign, nonatomic, readonly) NSUInteger slothEPassThroughCount;
 /// Seconds on a monotonic clock (tests inject their own).

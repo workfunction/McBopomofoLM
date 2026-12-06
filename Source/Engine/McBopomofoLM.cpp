@@ -98,6 +98,16 @@ void McBopomofoLM::loadUserPhrases(const char* userPhrasesDataPath,
   }
 }
 
+void McBopomofoLM::loadLearnedPhrases(const char* learnedPhrasesDataPath) {
+  learnedPhrases_.close();
+  if (learnedPhrasesDataPath) {
+    learnedPhrasesDataPath_ = learnedPhrasesDataPath;
+    learnedPhrases_.open(learnedPhrasesDataPath);
+  } else {
+    learnedPhrasesDataPath_.reset();
+  }
+}
+
 bool McBopomofoLM::isAssociatedPhrasesV2Loaded() const {
   return associatedPhrasesV2_.isLoaded();
 }
@@ -134,6 +144,14 @@ std::vector<McBopomofoLM::UserFileIssue> McBopomofoLM::getUserFileIssues()
     for (const auto& issue : userPhrases_.getParsingIssues()) {
       issues.emplace_back(McBopomofoLM::UserFileType::USER_PHRASES,
                           userPhrasesDataPath_.value(),
+                          TranslateIssue(issue.type), issue.lineNumber);
+    }
+  }
+
+  if (learnedPhrasesDataPath_.has_value()) {
+    for (const auto& issue : learnedPhrases_.getParsingIssues()) {
+      issues.emplace_back(McBopomofoLM::UserFileType::USER_PHRASES,
+                          learnedPhrasesDataPath_.value(),
                           TranslateIssue(issue.type), issue.lineNumber);
     }
   }
@@ -195,6 +213,30 @@ McBopomofoLM::getUnigrams(const std::string& key) {
                                               insertedValues);
   }
 
+  // v3.4s (Sol r61): the auto-added words, a second user phrase file with the same score
+  if (learnedPhrases_.hasUnigrams(key)) {
+    std::vector<Formosa::Gramambular2::LanguageModel::Unigram> more =
+        filterAndTransformUnigrams(learnedPhrases_.getUnigrams(key),
+                                   excludedValues, insertedValues);
+    userUnigrams.insert(userUnigrams.end(), more.begin(), more.end());
+  }
+
+  // v3.4s: temporary learned phrases, after her own (multi-syllable keys only: they are 2-4 syllables)
+  if (std::shared_ptr<const TemporaryPhrases> temp = temporaryPhrases();
+      temp != nullptr &&
+      key.find(Formosa::Gramambular2::ReadingGrid::kDefaultSeparator) != std::string::npos) {
+    auto it = temp->find(key);
+    if (it != temp->end()) {
+      std::vector<Formosa::Gramambular2::LanguageModel::Unigram> raw;
+      for (const std::string& v : it->second) {
+        raw.emplace_back(v, UserPhrasesLM::kUserUnigramScore);
+      }
+      std::vector<Formosa::Gramambular2::LanguageModel::Unigram> more =
+          filterAndTransformUnigrams(raw, excludedValues, insertedValues);
+      userUnigrams.insert(userUnigrams.end(), more.begin(), more.end());
+    }
+  }
+
   if (languageModel_.hasUnigrams(key)) {
     std::vector<Formosa::Gramambular2::LanguageModel::Unigram>
         rawGlobalUnigrams = languageModel_.getUnigrams(key);
@@ -253,7 +295,12 @@ bool McBopomofoLM::hasUnigrams(const std::string& key) {
   }
 
   if (!excludedPhrases_.hasUnigrams(key)) {
-    return userPhrases_.hasUnigrams(key) || languageModel_.hasUnigrams(key);
+    if (std::shared_ptr<const TemporaryPhrases> temp = temporaryPhrases();
+        temp != nullptr && temp->count(key) > 0) {
+      return true;
+    }
+    return userPhrases_.hasUnigrams(key) || learnedPhrases_.hasUnigrams(key) ||
+           languageModel_.hasUnigrams(key);
   }
 
   return !getUnigrams(key).empty();
@@ -387,6 +434,66 @@ void McBopomofoLM::loadExcludedPhrases(const char* data, size_t length) {
 void McBopomofoLM::loadPhraseReplacementMap(const char* data, size_t length) {
   phraseReplacement_.close();
   phraseReplacement_.load(data, length);
+}
+
+}  // namespace McBopomofo
+
+namespace McBopomofo {
+
+void McBopomofoLM::setTemporaryPhrases(std::shared_ptr<const TemporaryPhrases> phrases) {
+  std::lock_guard<std::mutex> lock(temporaryMutex_);
+  temporaryPhrases_ = std::move(phrases);
+}
+
+std::shared_ptr<const McBopomofoLM::TemporaryPhrases> McBopomofoLM::temporaryPhrases() const {
+  std::lock_guard<std::mutex> lock(temporaryMutex_);
+  return temporaryPhrases_;
+}
+
+// Sol r62: compared with the values the walk sees: each source's entries go through the same exclusion and
+// transformation (phrase replacement, macros, Chinese conversion) as in getUnigrams, so a replaced or converted user
+// phrase is still hers, and an excluded entry never makes the same text from another entry hers.
+bool McBopomofoLM::isUserPhrase(const std::string& key, const std::string& value, bool* temporary) {
+  if (temporary != nullptr) {
+    *temporary = false;
+  }
+  std::unordered_set<std::string> excludedValues;
+  if (excludedPhrases_.hasUnigrams(key)) {
+    for (const auto& u : excludedPhrases_.getUnigrams(key)) {
+      excludedValues.insert(u.value());
+    }
+  }
+  auto shows = [&](const std::vector<Formosa::Gramambular2::LanguageModel::Unigram>& raw) {
+    std::unordered_set<std::string> insertedValues;
+    for (const auto& u : filterAndTransformUnigrams(raw, excludedValues, insertedValues)) {
+      if (u.value() == value) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (UserPhrasesLM* own : {&userPhrases_, &learnedPhrases_}) {
+    if (own->hasUnigrams(key) && shows(own->getUnigrams(key))) {
+      return true;
+    }
+  }
+  std::shared_ptr<const TemporaryPhrases> temp = temporaryPhrases();
+  if (temp != nullptr) {
+    auto it = temp->find(key);
+    if (it != temp->end()) {
+      std::vector<Formosa::Gramambular2::LanguageModel::Unigram> raw;
+      for (const std::string& v : it->second) {
+        raw.emplace_back(v, UserPhrasesLM::kUserUnigramScore);
+      }
+      if (shows(raw)) {
+        if (temporary != nullptr) {
+          *temporary = true;
+        }
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace McBopomofo

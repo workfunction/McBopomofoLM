@@ -26,6 +26,9 @@
 #import "McBopomofo-Swift.h"
 
 #include "UTF8Helper.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "AssociatedPhrasesV2.h"
 
 @import OpenCCBridge;
@@ -135,6 +138,29 @@ static void LTLoadVariantAnnotatorData()
     gLanguageModelMcBopomofo.loadUserPhrases([self userPhrasesDataPathMcBopomofo].UTF8String, [self excludedPhrasesDataPathMcBopomofo].UTF8String);
     gLanguageModelPlainBopomofo.loadUserPhrases(userPhraseForPlainBopomofo ? [self userPhrasesDataPathPlainBopomofo].UTF8String : NULL,
         [self excludedPhrasesDataPathPlainBopomofo].UTF8String);
+    // McBopomofoLM v3.4s (Sol r61): the auto-added words, a second user phrase file (reloaded with data.txt: the
+    // folder's FSEvents, 「重新載入使用者詞彙」, and a promotion all come here)
+    gLanguageModelMcBopomofo.loadLearnedPhrases([self learnedPhrasesDataPathMcBopomofo].UTF8String);
+}
+
++ (void)loadLearnedPhrasesForTesting:(nullable NSString *)path
+{
+    gLanguageModelMcBopomofo.loadLearnedPhrases(path.UTF8String);
+}
+
++ (BOOL)ensureLearnedPhrasesFileExists
+{
+    if (![self checkIfUserDataFolderExists]) {
+        return NO;
+    }
+    NSString *path = [self learnedPhrasesDataPathMcBopomofo];
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        close(fd);
+        return YES;
+    }
+    struct stat st;
+    return errno == EEXIST && lstat(path.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 + (void)loadUserPhraseReplacement
@@ -443,6 +469,11 @@ static void LTLoadVariantAnnotatorData()
 + (NSString *)excludedPhrasesDataPathPlainBopomofo
 {
     return [[self dataFolderPath] stringByAppendingPathComponent:@"exclude-phrases-plain-bpmf.txt"];
+}
+
++ (NSString *)learnedPhrasesDataPathMcBopomofo
+{
+    return [[self dataFolderPath] stringByAppendingPathComponent:@"learned-phrases.txt"];
 }
 
 + (NSString *)phraseReplacementDataPathMcBopomofo

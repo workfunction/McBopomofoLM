@@ -1,6 +1,7 @@
 // SlothE-T runtime for the McBopomofoLM side-by-side test build.
 
 #import "SlothERuntime.h"
+#import "LanguageModelManager.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -454,9 +455,11 @@ static const size_t kEagerStepCount = sizeof(kEagerOrder) / sizeof(kEagerOrder[0
     // direction, drops everything made before it that has not been written yet).
     std::atomic<uint64_t> _logState;
     id _diagnosticLogObserver;
+    id _userPhraseLocationObserver;  // v3.4s: the auto-added words follow her user phrase folder
     NSISO8601DateFormatter *_logFormatter; // log queue only
     SlothECorrectionLog *_correctionLog;   // v3.4q: own queue, own switch
     SlothELearnedPicks *_learnedPicks;     // v3.4r: own queue, own switch
+    SlothELearnedPhrases *_learnedPhrases; // v3.4s: own queue, own switches
 
     dispatch_queue_t _computeQueue;
     // coalescing job mailbox (any thread, under _jobMutex)
@@ -485,6 +488,7 @@ static const size_t kEagerStepCount = sizeof(kEagerOrder) / sizeof(kEagerOrder[0
 @synthesize logPath = _logPath;
 @synthesize correctionLog = _correctionLog;
 @synthesize learnedPicks = _learnedPicks;
+@synthesize learnedPhrases = _learnedPhrases;
 @synthesize computeQueue = _computeQueue;
 @synthesize debugComputeDelayMilliseconds = _debugComputeDelayMilliseconds;
 @synthesize commitWaitMilliseconds = _commitWaitMilliseconds;
@@ -570,6 +574,16 @@ static const size_t kEagerStepCount = sizeof(kEagerOrder) / sizeof(kEagerOrder[0
         if (logPath != nil) {
             _correctionLog.path = [SlothERuntime correctionLogPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
             _learnedPicks.path = [SlothERuntime learnedPicksPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
+            _learnedPhrases.path = [[SlothERuntime learnedPicksPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier].stringByDeletingLastPathComponent stringByAppendingPathComponent:@"learned-phrases.json"];
+        }
+        if (![SlothERuntime runningUnderXCTest]) {
+            // v3.4s (Sol r61): promotion writes learned-phrases.txt next to her data.txt (never data.txt), and follows
+            // a change of that folder; a test host never promotes unless a test sets the path
+            _learnedPhrases.permanentPhrasesPath = LanguageModelManager.learnedPhrasesDataPathMcBopomofo;
+            SlothELearnedPhrases *phrases = _learnedPhrases;
+            _userPhraseLocationObserver = [NSNotificationCenter.defaultCenter addObserverForName:@"UserPhraseLocationDidChangeNotification" object:nil queue:nil usingBlock:^(NSNotification *note) {
+                phrases.permanentPhrasesPath = LanguageModelManager.learnedPhrasesDataPathMcBopomofo;
+            }];
         }
         if (![SlothERuntime runningUnderXCTest]) {  // v3.4r (§27.6); a test host sets its own path
             _aneRefusalsPath = [SlothEANERefusals defaultPathForBundleIdentifier:NSBundle.mainBundle.bundleIdentifier];
@@ -650,6 +664,7 @@ static const size_t kEagerStepCount = sizeof(kEagerOrder) / sizeof(kEagerOrder[0
         _computeQueue = dispatch_queue_create("org.openvanilla.McBopomofoLM.slothe.compute", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         _correctionLog = [[SlothECorrectionLog alloc] initWithPath:(logPath != nil ? [logPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"corrections.jsonl"] : nil) defaults:nil];
         _learnedPicks = [[SlothELearnedPicks alloc] initWithPath:(logPath != nil ? [logPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"learned-picks.json"] : nil) defaults:nil];
+        _learnedPhrases = [[SlothELearnedPhrases alloc] initWithPath:(logPath != nil ? [logPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"learned-phrases.json"] : nil) defaults:nil];
         _commitWaitMilliseconds = 30;
         _prewarmIdleSeconds = 1.0;
         _minEncoderANECostPercent = 99.0;
@@ -718,6 +733,9 @@ static const size_t kEagerStepCount = sizeof(kEagerOrder) / sizeof(kEagerOrder[0
 
 - (void)dealloc
 {
+    if (_userPhraseLocationObserver != nil) {
+        [NSNotificationCenter.defaultCenter removeObserver:_userPhraseLocationObserver];
+    }
     if (_diagnosticLogObserver != nil) {
         [NSNotificationCenter.defaultCenter removeObserver:_diagnosticLogObserver];
     }
@@ -2762,6 +2780,7 @@ static SlothEModelStoreResult *WrapStoreResult(const McBopomofoSlothE::ModelStor
     });
     [_correctionLog flush];  // v3.4q: its own queue
     [_learnedPicks flush];   // v3.4r: its own queue
+    [_learnedPhrases flush];  // v3.4s
 }
 
 #pragma mark - Log file (log queue)

@@ -236,6 +236,10 @@ class McBopomofoInputMethodController: IMKInputController {
             menu.addItem(
                 withTitle: NSLocalizedString("Forget Learned Picks", comment: ""),
                 action: #selector(forgetLearnedPicks(_:)), keyEquivalent: "")
+            // v3.4s (Sol r61): the auto-added words have their own file next to data.txt
+            menu.addItem(
+                withTitle: NSLocalizedString("Edit Auto-Added Words", comment: ""),
+                action: #selector(openLearnedPhrases(_:)), keyEquivalent: "")
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -537,6 +541,7 @@ class McBopomofoInputMethodController: IMKInputController {
     /// v3.4r: forgets every remembered pick (the file and the in-memory state), whether the switch is on or off.
     @objc func forgetLearnedPicks(_ sender: Any?) {
         SlothERuntime.shared.learnedPicks.forgetAll()
+        SlothERuntime.shared.learnedPhrases.forgetAll()  // v3.4s: the temporary phrases; her data.txt stays
     }
 
     @objc func toggleSlothEDemoteShownCandidate(_ sender: Any?) {
@@ -583,6 +588,11 @@ class McBopomofoInputMethodController: IMKInputController {
 
     @objc func openUserPhrasesPlainBopomofo(_ sender: Any?) {
         (NSApp.delegate as? AppDelegate)?.openUserPhrasesPlainBopomofo(sender)
+    }
+
+    /// v3.4s: opens learned-phrases.txt (the auto-added words), like "Edit User Phrases" opens data.txt.
+    @objc func openLearnedPhrases(_ sender: Any?) {
+        (NSApp.delegate as? AppDelegate)?.openLearnedPhrases(sender)
     }
 
     @objc func openExcludedPhrasesPlainBopomofo(_ sender: Any?) {
